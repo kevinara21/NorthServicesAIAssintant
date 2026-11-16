@@ -65,14 +65,37 @@ function limpiarFormatoRespuesta(texto) {
     .replace(/_(.*?)_/g, '$1');
 }
 
+// Hora local (Perú) del mensaje. Acepta Date o el número que guarda el
+// historial en localStorage; devuelve '' si la marca no es válida para que
+// los mensajes antiguos (sin hora) no muestren texto raro.
+function formatearHoraMensaje(marca) {
+  if (!marca) return '';
+
+  const fecha = marca instanceof Date ? marca : new Date(marca);
+  if (Number.isNaN(fecha.getTime())) return '';
+
+  return fecha.toLocaleTimeString('es-PE', {
+    timeZone: 'America/Lima',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+function formatearDuracionRespuesta(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
 const estilosEnlaceChat = {
-  color: '#DD2226',
+  color: 'var(--color-primary-text)',
   textDecoration: 'underline',
   fontWeight: 600,
   wordBreak: 'break-all',
 };
 
-function renderizarTextoEnriquecido(texto) {
+function renderizarTextoEnriquecido(texto, esUsuario = false) {
   const textoLimpio = limpiarFormatoRespuesta(texto);
   const patron = /(https?:\/\/[^\s<>)'"\]}]+)|([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})|(\+[\d\s()-]{7,18}\d)/g;
   const fragmentos = [];
@@ -100,7 +123,7 @@ function renderizarTextoEnriquecido(texto) {
           href={enlace.href}
           target={enlace.externo ? '_blank' : undefined}
           rel={enlace.externo ? 'noreferrer' : undefined}
-          style={estilosEnlaceChat}
+          style={esUsuario ? { ...estilosEnlaceChat, color: '#ffffff' } : estilosEnlaceChat}
         >
           {enlace.texto}
         </a>
@@ -150,7 +173,7 @@ function renderizarConGuia(texto, palabraResaltada, palabras) {
 // ============================================================================
 // Componente principal
 // ============================================================================
-export default function Chatbot({ token, uid }) {
+export default function Chatbot({ token, uid, nombreUsuario }) {
   // Log de carga (solo 1 vez por vida de la página y solo en dev)
   useEffect(() => {
     if (chatbotLogImpreso) return;
@@ -753,6 +776,10 @@ export default function Chatbot({ token, uid }) {
     setCargando(true);
     habilitarAudioParaRespuesta();
 
+    // Se guarda el instante de envío para la hora de la pregunta y, como
+    // respaldo, para calcular la duración si el backend no envía métricas.
+    const inicioConsulta = Date.now();
+
     setHistorial((prev) => {
       indiceBotAutoRef.current = prev.length + 1;
       return [
@@ -760,12 +787,15 @@ export default function Chatbot({ token, uid }) {
         {
           emisor: 'usuario',
           texto: consultaUsuario,
+          creadoEn: inicioConsulta,
         },
         {
           emisor: 'bot',
           texto: '',
           fuentes: [],
           metricas: null,
+          creadoEn: inicioConsulta,
+          finalizadoEn: null,
         },
       ];
     });
@@ -971,6 +1001,13 @@ export default function Chatbot({ token, uid }) {
             logDebug('EVENTO FIN RECIBIDO');
             cancelarVolcado();
             volcarTextoPendiente();
+            actualizarUltimoBot((ultimo) => ({
+              ...ultimo,
+              finalizadoEn: ultimo.finalizadoEn || Date.now(),
+              duracionMs:
+                ultimo.metricas?.totalMs ??
+                (Date.now() - (ultimo.creadoEn || inicioConsulta)),
+            }));
             if (!respuestaConError && !sonidoReproducido) {
               sonidoReproducido = true;
               reproducirSonidoRespuesta(textoAcumulado, indiceBotAutoRef.current);
@@ -1014,6 +1051,20 @@ export default function Chatbot({ token, uid }) {
 
       cancelarVolcado();
       volcarTextoPendiente();
+
+      // Algunas rutas del backend cierran el stream sin evento "fin"
+      // (p. ej. consultas fuera de alcance). La respuesta ya está completa,
+      // así que se marca la hora aquí para no dejar el mensaje sin ella.
+      actualizarUltimoBot((ultimo) => {
+        if (ultimo.finalizadoEn) return ultimo;
+        return {
+          ...ultimo,
+          finalizadoEn: Date.now(),
+          duracionMs:
+            ultimo.metricas?.totalMs ??
+            (Date.now() - (ultimo.creadoEn || inicioConsulta)),
+        };
+      });
 
       // Algunas rutas del backend envían su respuesta sin evento "fin"
       // (p. ej. consultas fuera de alcance). Si terminó el stream y hay
@@ -1061,6 +1112,10 @@ export default function Chatbot({ token, uid }) {
                 error?.message ||
                 'No se pudo conectar con el servidor.'
               }`,
+            finalizadoEn: ultimo.finalizadoEn || Date.now(),
+            duracionMs:
+              ultimo.metricas?.totalMs ??
+              (Date.now() - (ultimo.creadoEn || inicioConsulta)),
           };
         }
 
@@ -1096,8 +1151,26 @@ export default function Chatbot({ token, uid }) {
     ];
 
     historial.forEach((mensaje) => {
-      const autor = mensaje.emisor === 'usuario' ? 'Tú' : 'Asistente North Services';
-      lineas.push(`${autor}:`);
+      // En el archivo descargado se usa el nombre real del usuario en lugar
+      // de "Tú": el TXT puede compartirse y debe identificar quién preguntó.
+      const autor = mensaje.emisor === 'usuario'
+        ? (nombreUsuario || 'Tú')
+        : 'Asistente North Services';
+
+      // La hora de la pregunta es la de envío y la de la respuesta es la de
+      // finalización. La duración solo tiene sentido en las respuestas.
+      const marcaHora = mensaje.emisor === 'usuario'
+        ? mensaje.creadoEn
+        : (mensaje.finalizadoEn || mensaje.creadoEn);
+      const hora = formatearHoraMensaje(marcaHora);
+      const duracion = mensaje.emisor === 'bot'
+        ? formatearDuracionRespuesta(mensaje.metricas?.totalMs ?? mensaje.duracionMs)
+        : '';
+      const sufijoTiempo = hora
+        ? ` [${hora}${duracion ? ` · ${duracion}` : ''}]`
+        : '';
+
+      lineas.push(`${autor}${sufijoTiempo}:`);
       lineas.push(mensaje.texto || '(sin contenido)');
 
       const descargas = (mensaje.fuentes || [])
@@ -1201,11 +1274,11 @@ export default function Chatbot({ token, uid }) {
         ref={contenedorChatRef}
         onScroll={manejarScrollChat}
         style={{
-          border: '1px solid #cbd5e1',
+          border: '1px solid var(--color-border-strong)',
           borderRadius: '8px',
           padding: '15px',
           overflowY: 'auto',
-          background: '#f8fafc',
+          background: 'var(--color-surface-soft)',
           display: 'flex',
           flexDirection: 'column',
           gap: '12px',
@@ -1216,7 +1289,7 @@ export default function Chatbot({ token, uid }) {
         {historial.length === 0 && (
           <div
             style={{
-              color: '#94a3b8',
+              color: 'var(--color-text-subtle)',
               textAlign: 'center',
               marginTop: '190px',
             }}
@@ -1225,7 +1298,7 @@ export default function Chatbot({ token, uid }) {
               style={{
                 fontSize: '16px',
                 fontWeight: 600,
-                color: '#64748b',
+                color: 'var(--color-text-muted)',
                 marginBottom: '6px',
               }}
             >
@@ -1238,6 +1311,13 @@ export default function Chatbot({ token, uid }) {
         {historial.map((msg, i) => {
           const esUsuario = msg.emisor === 'usuario';
           const conEscucha = !esUsuario && Boolean(msg.texto);
+          const marcaHora = esUsuario
+            ? msg.creadoEn
+            : msg.finalizadoEn;
+          const horaMensaje = formatearHoraMensaje(marcaHora);
+          const duracionRespuesta = !esUsuario
+            ? formatearDuracionRespuesta(msg.metricas?.totalMs ?? msg.duracionMs)
+            : '';
 
           return (
             <div
@@ -1253,9 +1333,9 @@ export default function Chatbot({ token, uid }) {
                 className={`chat-message-bubble${esUsuario ? ' chat-message-bubble--user' : ''}`}
                 style={{
                   background:
-                    esUsuario ? '#DD2226' : '#ffffff',
+                    esUsuario ? '#DD2226' : 'var(--color-surface)',
                   color:
-                    esUsuario ? '#ffffff' : '#0f172a',
+                    esUsuario ? '#ffffff' : 'var(--color-text-main)',
                   padding: '10px 13px',
                   borderRadius:
                     esUsuario
@@ -1265,7 +1345,7 @@ export default function Chatbot({ token, uid }) {
                   fontSize: '14px',
                   whiteSpace: 'pre-wrap',
                   border:
-                    esUsuario ? 'none' : '1px solid #e2e8f0',
+                    esUsuario ? 'none' : '1px solid var(--color-border)',
                   boxShadow:
                     esUsuario
                       ? 'none'
@@ -1278,11 +1358,11 @@ export default function Chatbot({ token, uid }) {
                 {msg.texto ? (
                   !esUsuario && mensajeLeyendo === i
                     ? renderizarConGuia(msg.texto, palabraLeyendo, palabrasParaVoz(msg.texto))
-                    : renderizarTextoEnriquecido(msg.texto)
+                    : renderizarTextoEnriquecido(msg.texto, esUsuario)
                 ) : (
                   <span
                     style={{
-                      color: '#64748b',
+                      color: 'var(--color-text-muted)',
                       fontStyle: 'italic',
                     }}
                   >
@@ -1339,6 +1419,21 @@ export default function Chatbot({ token, uid }) {
                       {descarga.etiqueta}
                     </button>
                   ))}
+
+              {horaMensaje && (
+                <time
+                  className="chat-message-hora"
+                  dateTime={new Date(marcaHora).toISOString()}
+                  title={
+                    esUsuario
+                      ? `Pregunta enviada a las ${horaMensaje}`
+                      : `Respuesta generada a las ${horaMensaje}`
+                  }
+                >
+                  {horaMensaje}
+                  {duracionRespuesta ? ` · ${duracionRespuesta}` : ''}
+                </time>
+              )}
             </div>
           );
         })}
@@ -1348,7 +1443,7 @@ export default function Chatbot({ token, uid }) {
           <div
             style={{
               alignSelf: 'flex-start',
-              color: '#64748b',
+              color: 'var(--color-text-muted)',
               fontSize: '13px',
               paddingLeft: '4px',
             }}
@@ -1368,13 +1463,13 @@ export default function Chatbot({ token, uid }) {
           style={{
             flex: 1,
             padding: '11px 12px',
-            border: '1px solid #cbd5e1',
+            border: '1px solid var(--color-border-strong)',
             borderRadius: '6px',
             outline: 'none',
             fontSize: '14px',
-            color: '#0f172a',
+            color: 'var(--color-text-main)',
             boxSizing: 'border-box',
-            background: cargando ? '#f8fafc' : '#fff',
+            background: cargando ? 'var(--color-surface-soft)' : 'var(--color-surface)',
           }}
         />
 

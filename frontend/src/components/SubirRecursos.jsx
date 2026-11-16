@@ -247,10 +247,10 @@ export default function SubirRecursos({ token, alCompletar }) {
     <div
       className="resource-upload-panel"
       style={{
-        background: '#FFFFFF',
+        background: 'var(--color-surface)',
         padding: 20,
         borderRadius: 8,
-        border: '1px solid #E5E7EB',
+        border: '1px solid var(--color-border)',
         marginBottom: 20,
       }}
     >
@@ -258,21 +258,21 @@ export default function SubirRecursos({ token, alCompletar }) {
         className="resource-upload-form"
         style={{
           margin: '0 0 6px 0',
-          color: '#000000',
+          color: 'var(--color-heading)',
           fontWeight: 700,
           display: 'flex',
           alignItems: 'center',
           gap: 8,
         }}
       >
-        <FiUploadCloud aria-hidden="true" style={{ color: '#000000', fontSize: 20 }} />
+        <FiUploadCloud aria-hidden="true" style={{ color: 'var(--color-heading)', fontSize: 20 }} />
         Publicación de Recursos
       </h3>
 
       <p
         style={{
           margin: '0 0 15px',
-          color: '#6B7280',
+          color: 'var(--color-text-muted)',
           fontSize: 13,
         }}
       >
@@ -289,9 +289,9 @@ export default function SubirRecursos({ token, alCompletar }) {
             borderRadius: 5,
             marginBottom: 15,
             fontSize: 13,
-            background: '#fee2e2',
-            color: '#b91c1c',
-            border: '1px solid #fecaca',
+            background: 'var(--color-danger-soft)',
+            color: 'var(--color-danger-text)',
+            border: '1px solid var(--color-danger-border)',
           }}
         >
           {mensaje.texto}
@@ -324,11 +324,11 @@ export default function SubirRecursos({ token, alCompletar }) {
             disabled={cargando}
             style={{
               padding: 9,
-              border: '1px solid #E5E7EB',
+              border: '1px solid var(--color-border)',
               borderRadius: 4,
               outline: 'none',
-              background: '#FFFFFF',
-              color: '#111827',
+              background: 'var(--color-surface)',
+              color: 'var(--color-text-main)',
             }}
           />
 
@@ -354,11 +354,11 @@ export default function SubirRecursos({ token, alCompletar }) {
             disabled={cargando || soloManual}
             style={{
               padding: 9,
-              border: '1px solid #E5E7EB',
+              border: '1px solid var(--color-border)',
               borderRadius: 4,
               outline: 'none',
-              background: '#FFFFFF',
-              color: '#111827',
+              background: 'var(--color-surface)',
+              color: 'var(--color-text-main)',
             }}
           />
         </div>
@@ -373,13 +373,13 @@ export default function SubirRecursos({ token, alCompletar }) {
           rows={3}
           style={{
             padding: 9,
-            border: '1px solid #E5E7EB',
+            border: '1px solid var(--color-border)',
             borderRadius: 4,
             fontFamily: 'inherit',
             resize: 'vertical',
             outline: 'none',
-            background: '#FFFFFF',
-            color: '#111827',
+            background: 'var(--color-surface)',
+            color: 'var(--color-text-main)',
           }}
         />
 
@@ -531,7 +531,7 @@ export default function SubirRecursos({ token, alCompletar }) {
                 display: 'flex',
                 justifyContent: 'space-between',
                 fontSize: 12,
-                color: '#6B7280',
+                color: 'var(--color-text-muted)',
                 marginBottom: 5,
               }}
             >
@@ -542,7 +542,7 @@ export default function SubirRecursos({ token, alCompletar }) {
             <div
               style={{
                 width: '100%',
-                background: '#E5E7EB',
+                background: 'var(--color-border)',
                 height: 8,
                 borderRadius: 4,
                 overflow: 'hidden',
@@ -563,7 +563,7 @@ export default function SubirRecursos({ token, alCompletar }) {
                 style={{
                   marginTop: 7,
                   fontSize: 11,
-                  color: '#6B7280',
+                  color: 'var(--color-text-muted)',
                 }}
               >
                 El archivo ya fue enviado. El servidor
@@ -581,7 +581,7 @@ export default function SubirRecursos({ token, alCompletar }) {
           style={{
             padding: 11,
             background: cargando
-              ? '#9CA3AF'
+              ? 'var(--color-text-subtle)'
               : '#DD2226',
             color: '#fff',
             border: 'none',

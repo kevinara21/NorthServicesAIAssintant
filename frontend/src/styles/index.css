@@ -7,6 +7,7 @@
   --color-primary: #DD2226;
   --color-primary-dark: #B5181C;
   --color-primary-light: #FF3B3F;
+  --color-primary-text: #DD2226;
   --color-primary-alpha10: rgba(221, 34, 38, 0.10);
   --color-primary-alpha20: rgba(221, 34, 38, 0.20);
   --color-primary-alpha50: rgba(221, 34, 38, 0.50);
@@ -28,6 +29,33 @@
   --color-text-muted: #6B7280;
   --color-text-dark-main: #F9FAFB;
   --color-text-dark-muted: #9CA3AF;
+
+  /* ========== SEMANTIC SURFACES & CONTENT ========== */
+  --color-app-bg: #F8F9FA;
+  --color-shell-bg: #EEF1F0;
+  --color-surface: #FFFFFF;
+  --color-surface-soft: #F8FAFC;
+  --color-surface-muted: #F1F5F9;
+  --color-border: #E5E7EB;
+  --color-border-strong: #CBD5E1;
+  --color-text-soft: #334155;
+  --color-text-subtle: #94A3B8;
+  --color-heading: #0B0D12;
+
+  /* ========== STATUS TINTS ========== */
+  --color-danger-soft: #FFF5F5;
+  --color-danger-border: #FECACA;
+  --color-danger-text: #B91C1C;
+  --color-success-soft: #F0FDF4;
+  --color-success-border: #BBF7D0;
+  --color-success-text: #15803D;
+  --color-success-solid: #16A34A;
+  --color-info-soft: #EFF6FF;
+  --color-info-border: #BFDBFE;
+  --color-info-text: #1D4ED8;
+  --color-warning-soft: #FFFBEB;
+  --color-warning-border: #FDE68A;
+  --color-warning-text: #B45309;
 
   /* ========== TYPOGRAPHY ========== */
   --font-heading: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -70,6 +98,164 @@
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+/* ==========================================================================
+   MODO OSCURO — los tokens semánticos se redefinen y todo el sistema hereda
+   el tema sin duplicar reglas de componentes.
+   ========================================================================== */
+[data-theme="dark"] {
+  --color-app-bg: #0C0F14;
+  --color-shell-bg: #0C0F14;
+  --color-primary-text: #FF8A8D;
+  --color-surface: #14171E;
+  --color-surface-soft: #1A1E26;
+  --color-surface-muted: #212630;
+  --color-light-surface: #1A1E26;
+  --color-light-card: #14171E;
+  --color-light-border: #2A2F3A;
+  --color-border: #2A2F3A;
+  --color-border-strong: #3A4150;
+  --color-text-main: #E8EBF1;
+  --color-text-soft: #C7CDD8;
+  --color-text-muted: #99A2B1;
+  --color-text-subtle: #7C8796;
+  --color-heading: #F5F7FA;
+
+  --color-danger-soft: rgba(220, 38, 38, 0.14);
+  --color-danger-border: rgba(248, 113, 113, 0.4);
+  --color-danger-text: #FCA5A5;
+  --color-success-soft: rgba(22, 163, 74, 0.16);
+  --color-success-border: rgba(74, 222, 128, 0.35);
+  --color-success-text: #86EFAC;
+  --color-success-solid: #15803D;
+  --color-info-soft: rgba(37, 99, 235, 0.18);
+  --color-info-border: rgba(96, 165, 250, 0.4);
+  --color-info-text: #93C5FD;
+  --color-warning-soft: rgba(217, 119, 6, 0.16);
+  --color-warning-border: rgba(251, 191, 36, 0.4);
+  --color-warning-text: #FCD34D;
+
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.6);
+
+  color-scheme: dark;
+}
+
+[data-theme="dark"] body {
+  background-color: var(--color-app-bg);
+  color: var(--color-text-main);
+}
+
+[data-theme="dark"] input,
+[data-theme="dark"] select,
+[data-theme="dark"] textarea,
+[data-theme="dark"] option {
+  color-scheme: dark;
+}
+
+[data-theme="dark"] select,
+[data-theme="dark"] option {
+  background-color: var(--color-surface);
+  color: var(--color-text-main);
+}
+
+[data-theme="dark"] .dashboard-shell::before {
+  opacity: 0.22;
+}
+
+[data-theme="dark"] .dashboard-shell::after {
+  opacity: 0.07;
+  filter: invert(1);
+}
+
+[data-theme="dark"] .oil-loader {
+  background: var(--color-app-bg);
+}
+
+/* Toasts: el fondo claro translúcido no funciona sobre superficies oscuras */
+[data-theme="dark"] .toast-bubble {
+  background: rgba(20, 23, 30, 0.98);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+[data-theme="dark"] .toast-title {
+  color: var(--color-text-main);
+}
+
+[data-theme="dark"] .toast-message {
+  color: var(--color-text-soft);
+}
+
+[data-theme="dark"] .toast-close-btn {
+  color: var(--color-text-subtle);
+}
+
+[data-theme="dark"] .toast-close-btn:hover {
+  color: var(--color-text-main);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="dark"] .toast-progress-track {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* ==========================================================================
+   SELECTOR DE TEMA (claro / oscuro)
+   ========================================================================== */
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--color-light-border);
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--transition-fast), border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.theme-toggle:hover {
+  border-color: var(--color-primary);
+  background: var(--color-primary-alpha10);
+  color: var(--color-primary-text);
+}
+
+.theme-toggle svg {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+}
+
+.theme-toggle--icon {
+  width: 38px;
+  padding: 0;
+}
+
+.auth-theme-toggle {
+  position: fixed;
+  top: 18px;
+  right: 18px;
+  z-index: 30;
+}
+
+@media (max-width: 560px) {
+  .theme-toggle-label {
+    display: none;
+  }
+
+  .theme-toggle {
+    width: 38px;
+    padding: 0;
+  }
 }
 
 /* ========== GLOBAL RESET ========== */
@@ -115,7 +301,7 @@ body {
   font-weight: 400;
   line-height: 1.65;
   color: var(--color-text-main);
-  background-color: var(--color-white);
+  background-color: var(--color-app-bg);
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -133,7 +319,7 @@ h1, h2, h3, h4, h5, h6 {
   font-family: var(--font-heading);
   font-weight: 700;
   line-height: 1.15;
-  color: var(--color-black);
+  color: var(--color-heading);
   letter-spacing: -0.02em;
 }
 

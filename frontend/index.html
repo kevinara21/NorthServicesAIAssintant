@@ -5,6 +5,23 @@
     <link rel="icon" type="image/svg+xml" href="/NorthServices.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>North Services AI Assistant</title>
+    <script>
+      // Aplica el tema antes del primer pintado para evitar el destello claro.
+      (function () {
+        try {
+          var guardado = localStorage.getItem('ns-theme');
+          var tema = guardado === 'dark' || guardado === 'light'
+            ? guardado
+            : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+              ? 'dark'
+              : 'light');
+          document.documentElement.setAttribute('data-theme', tema);
+          document.documentElement.style.colorScheme = tema;
+        } catch (error) {
+          document.documentElement.setAttribute('data-theme', 'light');
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

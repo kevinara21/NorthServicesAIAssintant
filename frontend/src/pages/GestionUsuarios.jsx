@@ -201,16 +201,16 @@ export default function GestionUsuarios({ token }) {
       style={{
         padding: '20px',
         maxWidth: '100%',
-        background: '#fff',
+        background: 'var(--color-surface)',
         borderRadius: '8px',
-        border: '1px solid #cbd5e1'
+        border: '1px solid var(--color-border-strong)'
       }}
     >
       <h2
         style={{
           margin: '0 0 10px 0',
           fontSize: '20px',
-          color: '#0f172a'
+          color: 'var(--color-text-main)'
         }}
       >
         Panel de Administración de Usuarios
@@ -218,7 +218,7 @@ export default function GestionUsuarios({ token }) {
 
       <p
         style={{
-          color: '#64748b',
+          color: 'var(--color-text-muted)',
           marginBottom: '20px',
           fontSize: '14px'
         }}
@@ -232,17 +232,17 @@ export default function GestionUsuarios({ token }) {
           style={{
             width: '100%',
             borderCollapse: 'collapse',
-            background: '#fff',
+            background: 'var(--color-surface)',
             borderRadius: '6px',
             overflow: 'hidden',
-            border: '1px solid #e2e8f0'
+            border: '1px solid var(--color-border)'
           }}
         >
           <thead>
             <tr
               style={{
-                background: '#f8fafc',
-                borderBottom: '1px solid #e2e8f0',
+                background: 'var(--color-surface-soft)',
+                borderBottom: '1px solid var(--color-border)',
                 textAlign: 'left'
               }}
             >
@@ -290,7 +290,7 @@ export default function GestionUsuarios({ token }) {
                 <tr
                   key={userId || index}
                   style={{
-                    borderBottom: '1px solid #f1f5f9'
+                    borderBottom: '1px solid var(--color-surface-muted)'
                   }}
                 >
                   {/* ===============================
@@ -332,8 +332,8 @@ export default function GestionUsuarios({ token }) {
                       style={{
                         padding: '4px 8px',
                         borderRadius: '4px',
-                        border: '1px solid #cbd5e1',
-                        background: '#fff',
+                        border: '1px solid var(--color-border-strong)',
+                        background: 'var(--color-surface)',
                         cursor: 'pointer'
                       }}
                     >
@@ -375,8 +375,8 @@ export default function GestionUsuarios({ token }) {
                       style={{
                         padding: '4px 8px',
                         borderRadius: '4px',
-                        border: '1px solid #cbd5e1',
-                        background: '#fff',
+                        border: '1px solid var(--color-border-strong)',
+                        background: 'var(--color-surface)',
                         cursor: 'pointer'
                       }}
                     >

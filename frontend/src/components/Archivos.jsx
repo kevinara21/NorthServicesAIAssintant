@@ -809,11 +809,11 @@ const respuesta = await apiFetch('/api/rag/categorias', {
       </div>
       {confirmacion.visible && (
       <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: 16 }} onClick={() => setConfirmacion({ visible: false })}>
-        <div style={{ background: '#fff', borderRadius: 12, padding: '24px', maxWidth: 420, width: '100%', boxShadow: '0 20px 60px rgba(0,0,0,0.3)', border: '1px solid #e2e8f0' }} onClick={(e) => e.stopPropagation()}>
-          <div style={{ fontSize: 20, fontWeight: 700, color: '#0f172a', marginBottom: 8, overflowWrap: 'anywhere' }}>{confirmacion.titulo}</div>
-          <p style={{ color: '#64748b', fontSize: 14, lineHeight: 1.6, margin: 0, marginBottom: 24 }}>{confirmacion.mensaje}</p>
+        <div style={{ background: 'var(--color-surface)', borderRadius: 12, padding: '24px', maxWidth: 420, width: '100%', boxShadow: '0 20px 60px rgba(0,0,0,0.3)', border: '1px solid var(--color-border)' }} onClick={(e) => e.stopPropagation()}>
+          <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--color-text-main)', marginBottom: 8, overflowWrap: 'anywhere' }}>{confirmacion.titulo}</div>
+          <p style={{ color: 'var(--color-text-muted)', fontSize: 14, lineHeight: 1.6, margin: 0, marginBottom: 24 }}>{confirmacion.mensaje}</p>
           <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-            <button type="button" onClick={() => setConfirmacion({ visible: false })} style={{ padding: '10px 18px', border: '1px solid #cbd5e1', borderRadius: 6, background: '#fff', color: '#374151', cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>Cancelar</button>
+            <button type="button" onClick={() => setConfirmacion({ visible: false })} style={{ padding: '10px 18px', border: '1px solid var(--color-border-strong)', borderRadius: 6, background: 'var(--color-surface)', color: 'var(--color-text-soft)', cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>Cancelar</button>
             <button type="button" onClick={confirmacion.onConfirm} style={{ padding: '10px 18px', border: 'none', borderRadius: 6, background: '#DC2626', color: '#fff', cursor: 'pointer', fontWeight: 700, fontSize: 13 }}>{confirmacion.etiqueta || 'Enviar a papelera'}</button>
           </div>
         </div>

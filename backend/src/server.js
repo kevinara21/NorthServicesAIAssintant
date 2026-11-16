@@ -453,6 +453,35 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
+// Permite el paso al Administrador o a un rol que tenga habilitado el módulo
+// indicado en `permisos_rag_roles`. Se usa para que un rol con acceso a
+// Starlink o a Software y Manuales pueda administrar ese módulo desde la
+// sección "Administración" de la barra lateral, no solo consultarlo.
+const requireModuloRag = (modulo) => async (req, res, next) => {
+  try {
+    if (req.user.estado !== 'activo') {
+      return res.status(403).json({
+        ok: false,
+        error: 'Tu cuenta aún no ha sido habilitada para el sistema.',
+      });
+    }
+
+    if (ragCategorias.esAdministrador(req.user.rol)) return next();
+
+    const permitido = await ragCategorias.puedeAccederModulo(req.user.rol, modulo);
+    if (!permitido) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Tu rol no tiene permiso para administrar este módulo.',
+      });
+    }
+
+    next();
+  } catch (error) {
+    next(error);
+  }
+};
+
 // ============================================================
 // SLUG
 // ============================================================
@@ -2262,7 +2291,7 @@ app.put('/api/password/cambiar', verifyToken, async (req, res) => {
 app.post(
   '/api/admin/upload-recurso-unificado',
   verifyToken,
-  requireAdmin,
+  requireModuloRag('software_y_manuales'),
   uploadUnificado,
   async (req, res) => {
     try {
@@ -2689,7 +2718,7 @@ app.get('/api/recursos/:id/manual/download', verifyToken, (req, res) => {
   return descargarRecursoUnificado(req, res);
 });
 
-app.delete('/api/admin/recursos/:id', verifyToken, requireAdmin, async (req, res) => {
+app.delete('/api/admin/recursos/:id', verifyToken, requireModuloRag('software_y_manuales'), async (req, res) => {
   try {
     const referencia = db.collection('recursos').doc(req.params.id);
     const documento = await referencia.get();
@@ -6488,7 +6517,7 @@ app.get('/api/areas', async (req, res) => {
 // POZOS Y FACTURACIÓN
 // ============================================================
 
-app.get('/api/admin/starlink', verifyToken, requireAdmin, async (req, res) => {
+app.get('/api/admin/starlink', verifyToken, requireModuloRag('starlink'), async (req, res) => {
   try {
     const snapshot = await db.collection('facturacionStarlink').orderBy('diaPago', 'asc').get();
     const pozos = snapshot.docs.map((documento) => {
@@ -6549,7 +6578,7 @@ async function sincronizarStarlinkConMongoDB(datosPozo, operacion = 'crear') {
   }
 }
 
-app.post('/api/admin/starlink', verifyToken, requireAdmin, async (req, res) => {
+app.post('/api/admin/starlink', verifyToken, requireModuloRag('starlink'), async (req, res) => {
   try {
     const datos = normalizarDatosPozo(req.body);
     if (!datos.nombrePozo) return res.status(400).json({ ok: false, error: 'El nombre del pozo es obligatorio.' });
@@ -6570,7 +6599,7 @@ app.post('/api/admin/starlink', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
-app.put('/api/admin/starlink/:id', verifyToken, requireAdmin, async (req, res) => {
+app.put('/api/admin/starlink/:id', verifyToken, requireModuloRag('starlink'), async (req, res) => {
   try {
     const referencia = db.collection('facturacionStarlink').doc(req.params.id);
     const existente = await referencia.get();
@@ -6613,7 +6642,7 @@ app.put('/api/admin/starlink/:id', verifyToken, requireAdmin, async (req, res) =
 });
 
 // Endpoint para eliminar un pozo de Starlink
-app.delete('/api/admin/starlink/:id', verifyToken, requireAdmin, async (req, res) => {
+app.delete('/api/admin/starlink/:id', verifyToken, requireModuloRag('starlink'), async (req, res) => {
   try {
     const referencia = db.collection('facturacionStarlink').doc(req.params.id);
     const documento = await referencia.get();
@@ -6633,7 +6662,7 @@ app.delete('/api/admin/starlink/:id', verifyToken, requireAdmin, async (req, res
 });
 
 // Endpoint para sincronización manual de todos los datos con MongoDB
-app.post('/api/admin/starlink/sync-mongodb', verifyToken, requireAdmin, async (req, res) => {
+app.post('/api/admin/starlink/sync-mongodb', verifyToken, requireModuloRag('starlink'), async (req, res) => {
   try {
     const snapshot = await db.collection('facturacionStarlink').get();
     const pozos = snapshot.docs.map((documento) => {

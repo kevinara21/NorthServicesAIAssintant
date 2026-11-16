@@ -6,6 +6,7 @@ import Register from './Register';
 import { apiFetch, apiJson } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 import useCountdown, { formatearSegundos } from '../hooks/useCountdown';
+import ThemeToggle from '../components/common/ThemeToggle';
 
 const OTP_DIARIO = 5;
 
@@ -174,6 +175,8 @@ function Login({ onLoginSuccess }) {
     <div className="auth-viewport">
       <div className="auth-viewport-grid" aria-hidden="true" />
       <div className="auth-viewport-watermark" aria-hidden="true" />
+
+      <ThemeToggle className="auth-theme-toggle" />
 
       <div className={`auth-card auth-card-${vista}`}>
         {/* Encabezado corporativo persistente y unificado */}

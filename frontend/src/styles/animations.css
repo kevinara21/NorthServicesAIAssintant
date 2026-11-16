@@ -207,7 +207,7 @@
 }
 
 .scroll-hint:hover {
-  color: var(--color-primary);
+  color: var(--color-primary-text);
 }
 
 .scroll-mouse {
@@ -249,7 +249,7 @@
   justify-content: center;
   gap: 18px;
   min-height: 100vh;
-  background: var(--color-white);
+  background: var(--color-app-bg);
   color: var(--color-text-muted);
   font-family: var(--font-body, sans-serif);
 }
@@ -265,7 +265,7 @@
 }
 
 .oil-loader-label span {
-  color: var(--color-primary);
+  color: var(--color-primary-text);
 }
 
 /* Variante inline (dentro de paneles con fondo claro) */

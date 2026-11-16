@@ -44,18 +44,18 @@
 .btn-outline-white:hover {
   border-color: var(--color-white);
   background-color: var(--color-white);
-  color: var(--color-primary) !important;
+  color: var(--color-primary-dark) !important;
 }
 
 .btn-outline-dark {
   background-color: transparent;
-  border-color: var(--color-black);
-  color: var(--color-black) !important;
+  border-color: var(--color-text-main);
+  color: var(--color-text-main) !important;
 }
 
 .btn-outline-dark:hover {
-  background-color: var(--color-black);
-  color: var(--color-white) !important;
+  background-color: var(--color-text-main);
+  color: var(--color-surface) !important;
   transform: translateY(-2px);
 }
 
@@ -100,7 +100,7 @@
 .card-body-wrapper h3 {
   font-size: 1.25rem;
   margin-bottom: 0.75rem;
-  color: var(--color-black);
+  color: var(--color-heading);
 }
 
 .card-body-wrapper p {
@@ -128,7 +128,7 @@
 
 .card-feature-light h3,
 .card-feature-light h4 {
-  color: var(--color-black);
+  color: var(--color-heading);
   margin-bottom: 1rem;
 }
 
@@ -158,7 +158,7 @@
   font-family: var(--font-body);
   font-size: 0.95rem;
   color: var(--color-text-main);
-  background: var(--color-white);
+  background: var(--color-surface);
   border: 1px solid var(--color-light-border);
   border-radius: var(--border-radius-md);
   transition: all var(--transition-fast);
@@ -174,7 +174,7 @@
 .badge-primary {
   display: inline-block;
   background-color: var(--color-primary-alpha10);
-  color: var(--color-primary);
+  color: var(--color-primary-text);
   padding: 0.5rem 0.875rem;
   border-radius: var(--border-radius-md);
   font-size: 0.825rem;
@@ -185,7 +185,7 @@
 .badge-success {
   display: inline-block;
   background-color: rgba(34, 197, 94, 0.1);
-  color: #22C55E;
+  color: var(--color-success-text);
   padding: 0.5rem 0.875rem;
   border-radius: var(--border-radius-md);
   font-size: 0.825rem;
@@ -204,11 +204,11 @@
 
 .section-header h2 {
   margin-bottom: 0.75rem;
-  color: var(--color-black);
+  color: var(--color-heading);
 }
 
 .section-header h2 span {
-  color: var(--color-primary);
+  color: var(--color-primary-text);
 }
 
 .section-header p {
@@ -256,7 +256,7 @@
 
 /* ========== TEXT UTILITIES ========== */
 .text-primary {
-  color: var(--color-primary);
+  color: var(--color-primary-text);
 }
 
 .text-muted {
@@ -277,7 +277,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
-  color: var(--color-primary);
+  color: var(--color-primary-text);
   font-weight: 600;
   text-decoration: none;
   transition: all var(--transition-fast);
@@ -285,7 +285,7 @@
 
 .link-arrow-red:hover {
   gap: 0.75rem;
-  color: var(--color-primary-dark);
+  color: var(--color-primary-text);
 }
 
 /* ========== VISIBILITY UTILITIES ========== */
@@ -337,7 +337,7 @@
 .toast-bubble.toast-exito .toast-icon-container,
 .toast-bubble.toast-success .toast-icon-container {
   background: rgba(16, 185, 129, 0.14);
-  color: #059669;
+  color: var(--color-success-text);
 }
 .toast-bubble.toast-exito .toast-progress-bar,
 .toast-bubble.toast-success .toast-progress-bar {
@@ -346,7 +346,7 @@
 
 .toast-bubble.toast-error .toast-icon-container {
   background: rgba(221, 34, 38, 0.12);
-  color: #DD2226;
+  color: var(--color-primary-text);
 }
 .toast-bubble.toast-error .toast-progress-bar {
   background: #DD2226;
@@ -355,16 +355,16 @@
 .toast-bubble.toast-advertencia .toast-icon-container,
 .toast-bubble.toast-warning .toast-icon-container {
   background: rgba(245, 158, 11, 0.16);
-  color: #D97706;
+  color: var(--color-warning-text);
 }
 .toast-bubble.toast-advertencia .toast-progress-bar,
 .toast-bubble.toast-warning .toast-progress-bar {
-  background: #F59E0B;
+  background: var(--color-warning-text);
 }
 
 .toast-bubble.toast-info .toast-icon-container {
   background: rgba(59, 130, 246, 0.14);
-  color: #2563EB;
+  color: var(--color-info-text);
 }
 .toast-bubble.toast-info .toast-progress-bar {
   background: #3B82F6;
@@ -372,7 +372,7 @@
 
 .toast-bubble.toast-proceso .toast-icon-container {
   background: rgba(221, 34, 38, 0.12);
-  color: #B5181C;
+  color: var(--color-primary-text);
 }
 .toast-bubble.toast-proceso .toast-icon-container svg {
   animation: toastSpin 1s linear infinite;
@@ -402,13 +402,13 @@
   font-family: var(--font-heading, 'Plus Jakarta Sans', sans-serif);
   font-size: 13.5px;
   font-weight: 700;
-  color: #111827;
+  color: var(--color-text-main);
   line-height: 1.3;
 }
 
 .toast-message {
   font-size: 13px;
-  color: #4B5563;
+  color: var(--color-text-soft);
   line-height: 1.45;
   word-break: break-word;
   margin: 0;
@@ -418,7 +418,7 @@
   background: transparent;
   border: none;
   cursor: pointer;
-  color: #9CA3AF;
+  color: var(--color-text-subtle);
   padding: 4px;
   border-radius: 6px;
   display: flex;
@@ -431,7 +431,7 @@
 }
 
 .toast-close-btn:hover {
-  color: #111827;
+  color: var(--color-text-main);
   background: rgba(0, 0, 0, 0.06);
 }
 

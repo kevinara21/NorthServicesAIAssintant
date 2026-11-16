@@ -19,6 +19,7 @@ import {
 } from 'react-icons/fi';
 import { FaRobot } from 'react-icons/fa';
 import { apiFetch } from '../services/api';
+import ThemeToggle from './common/ThemeToggle';
 
 // Cada vista se descarga la primera vez que se abre: el panel inicial ya no
 // arrastra el peso del chat, los paneles de administración y la papelera.
@@ -89,11 +90,13 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   // que ya no puede usar, se vuelve al inicio.
   useEffect(() => {
     const sinAccesoRecursos = vistaActiva === 'recursos' && !puedeUsarRecursos && !esAdministrador;
+    const sinAccesoPublicar = vistaActiva === 'publicar-recursos' && !puedeUsarRecursos && !esAdministrador;
+    const sinAccesoStarlink = vistaActiva === 'facturacion' && !puedeUsarStarlink && !esAdministrador;
     const sinAccesoArchivos = (vistaActiva === 'archivos' || vistaActiva === 'papelera')
       && !puedeUsarArchivos
       && !esAdministrador;
-    if (sinAccesoRecursos || sinAccesoArchivos) setVistaActiva('inicio');
-  }, [vistaActiva, puedeUsarRecursos, puedeUsarArchivos, esAdministrador]);
+    if (sinAccesoRecursos || sinAccesoPublicar || sinAccesoStarlink || sinAccesoArchivos) setVistaActiva('inicio');
+  }, [vistaActiva, puedeUsarRecursos, puedeUsarStarlink, puedeUsarArchivos, esAdministrador]);
 
   const alternarAsistente = () => {
     const abriendo = !asistenteAbierto;
@@ -113,33 +116,45 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   }, [asistenteAbierto]);
 
   const opcionesPrincipales = [
-    { id: 'inicio', label: 'Inicio', icon: FiHome },
+    { id: 'inicio', label: 'Inicio', icon: FiHome, desc: 'Resumen y accesos rápidos.' },
     ...(esAdministrador || puedeUsarRecursos
-      ? [{ id: 'recursos', label: 'Recursos', icon: FiBookOpen }]
+      ? [{ id: 'recursos', label: 'Recursos', icon: FiBookOpen, desc: 'Software y manuales de la empresa.' }]
       : []),
     ...(esAdministrador || puedeUsarArchivos
       ? [
-        { id: 'archivos', label: 'Archivos', icon: FiFolder },
-        { id: 'papelera', label: 'Papelera', icon: FiTrash2 },
+        { id: 'archivos', label: 'Archivos', icon: FiFolder, desc: 'Documentos de tus categorías asignadas.' },
+        { id: 'papelera', label: 'Papelera', icon: FiTrash2, desc: 'Archivos eliminados que puedes restaurar.' },
       ]
       : []),
-    { id: 'perfil', label: 'Perfil', icon: FiUser },
+    { id: 'perfil', label: 'Perfil', icon: FiUser, desc: 'Tus datos, contraseña y sesión.' },
   ];
 
   // Starlink se mantiene como módulo independiente y solo aparece si el
 // backend autoriza el rol. El Administrador siempre lo tiene.
   const opcionesAdmin = [
-    { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud },
-    { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers },
-    { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield },
-    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Starlink', icon: FiWifi }] : []),
+    { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales al repositorio.' },
+    { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de las cuentas.' },
+    { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield, desc: 'Categorías, permisos y sincronización.' },
+    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales.' }] : []),
   ];
 
   const accesosAdmin = [
-    { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud },
-    { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers },
-    { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield },
-    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: FiWifi }] : []),
+    { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales al repositorio.' },
+    { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de las cuentas.' },
+    { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield, desc: 'Categorías, permisos y sincronización de la IA.' },
+    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales Starlink.' }] : []),
+  ];
+
+  // Módulos que un rol NO administrador puede gestionar cuando el
+  // Administrador se los habilita en "Conocimiento y roles". Se muestran en
+  // la sección "Administración" de la barra lateral, no en el menú general.
+  const opcionesAdminRol = [
+    ...(puedeUsarRecursos
+      ? [{ id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales al repositorio.' }]
+      : []),
+    ...(puedeUsarStarlink
+      ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales Starlink.' }]
+      : []),
   ];
 
   const cambiarVista = (vista) => {
@@ -150,17 +165,19 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const renderVista = () => {
     switch (vistaActiva) {
       case 'recursos': return (esAdministrador || puedeUsarRecursos)
-        ? <Recursos token={token} esAdministrador={esAdministrador} />
+        ? <Recursos token={token} esAdministrador={esAdministrador} puedeAdministrar={esAdministrador || puedeUsarRecursos} />
         : <section><h1>Recursos</h1><p>Tu rol no tiene acceso al módulo de Software y Manuales. Comunícate con el administrador si necesitas habilitarlo.</p></section>;
       case 'archivos': return (esAdministrador || puedeUsarArchivos)
         ? <Archivos token={token} usuario={usuario} />
         : <section><h1>Archivos</h1><p>Tu rol no tiene categorías de documentos asignadas. Comunícate con el administrador si necesitas acceso.</p></section>;
-      case 'publicar-recursos': return <SubirRecursos token={token} />;
+      case 'publicar-recursos': return (esAdministrador || puedeUsarRecursos)
+        ? <SubirRecursos token={token} />
+        : <section><h1>Publicar recursos</h1><p>Tu rol no tiene acceso al módulo de Software y Manuales. Comunícate con el administrador si necesitas habilitarlo.</p></section>;
       case 'usuarios': return <GestionUsuarios token={token} />;
       case 'conocimiento': return <GestionConocimiento token={token} />;
-      case 'facturacion': return (puedeUsarStarlink
+      case 'facturacion': return (esAdministrador || puedeUsarStarlink)
         ? <GestionFacturacion token={token} />
-        : <section><h1>Starlink</h1><p>Tu rol no tiene acceso a este módulo. Comunícate con el administrador si necesitas habilitarlo.</p></section>);
+        : <section><h1>Starlink</h1><p>Tu rol no tiene acceso a este módulo. Comunícate con el administrador si necesitas habilitarlo.</p></section>;
       case 'papelera': return (esAdministrador || puedeUsarArchivos)
         ? <Papelera token={token} usuario={usuario} />
         : <section><h1>Papelera</h1><p>Tu rol no tiene categorías de documentos asignadas. Comunícate con el administrador si necesitas acceso.</p></section>;
@@ -173,25 +190,29 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
               <h1>Bienvenid@, {usuario?.nombre || 'usuario'}</h1>
               <h3 className="dashboard-home-title">Tus herramientas</h3>
               <div className="dashboard-quick-links">
-                {opcionesPrincipales.slice(1).map(({ id, label, icon: Icon }) => (
+                {opcionesPrincipales.slice(1).map(({ id, label, desc, icon: Icon }) => (
                   <button type="button" key={id} onClick={() => cambiarVista(id)}>
-                    <Icon aria-hidden="true" />
-                    <span>{label}</span>
+                    <span className="dashboard-quick-icon"><Icon aria-hidden="true" /></span>
+                    <span className="dashboard-quick-text">
+                      <strong>{label}</strong>
+                      <small>{desc}</small>
+                    </span>
                     <FiChevronRight aria-hidden="true" />
                   </button>
                 ))}
               </div>
-              {esAdministrador && (
+              {(esAdministrador || opcionesAdminRol.length > 0) && (
                 <div className="dashboard-admin">
                   <h3 className="dashboard-home-title">Administración</h3>
                   <div className="company-inventory-links">
-                    {accesosAdmin.map(({ id, label, desc, icon: Icon }) => (
+                    {(esAdministrador ? accesosAdmin : opcionesAdminRol).map(({ id, label, desc, icon: Icon }) => (
                       <button type="button" className="company-inventory-link-button" key={id} onClick={() => cambiarVista(id)}>
-                        <span>
+                        <span className="dashboard-quick-icon"><Icon aria-hidden="true" /></span>
+                        <span className="dashboard-quick-text">
                           <strong>{label}</strong>
                           <small>{desc}</small>
                         </span>
-                        <Icon aria-hidden="true" />
+                        <FiChevronRight aria-hidden="true" />
                       </button>
                     ))}
                   </div>
@@ -283,10 +304,10 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
           <span className="dashboard-nav-title">General</span>
           {renderOpciones(opcionesPrincipales)}
 
-          {esAdministrador && (
+          {(esAdministrador || opcionesAdminRol.length > 0) && (
             <>
               <span className="dashboard-nav-title dashboard-nav-title-admin">Administración</span>
-              {renderOpciones(opcionesAdmin)}
+              {renderOpciones(esAdministrador ? opcionesAdmin : opcionesAdminRol)}
             </>
           )}
         </nav>
@@ -305,6 +326,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
             <span className="dashboard-section-label">North Services AI Assistant</span>
           </div>
           <div className="dashboard-topbar-user">
+            <ThemeToggle className="theme-toggle--topbar" />
             <span>{usuario?.email || 'Sesión activa'}</span>
             <span className="dashboard-avatar">{(usuario?.nombre || 'U').charAt(0).toUpperCase()}</span>
           </div>
@@ -329,7 +351,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
           <div className="floating-ai-content">
               {asistenteCargado && (
                 <Suspense fallback={<div className="dashboard-view-loading">Cargando asistente…</div>}>
-                  <Chatbot token={token} uid={usuario?.uid} />
+                  <Chatbot token={token} uid={usuario?.uid} nombreUsuario={nombreCompleto} />
                 </Suspense>
               )}
           </div>

@@ -206,7 +206,7 @@ const eliminarDefinitivo = async (lista) => {
       <div style={{ marginBottom: 24 }}>
         <span className="dashboard-eyebrow">Gestión de contenido</span>
         <h1 style={{ margin: '8px 0 12px' }}>Papelera</h1>
-        <p style={{ color: '#64748b', fontSize: 14, lineHeight: 1.6 }}>
+        <p style={{ color: 'var(--color-text-muted)', fontSize: 14, lineHeight: 1.6 }}>
           Elementos eliminados recientemente. Permanecen 30 días y luego se eliminan automáticamente. Al enviar a la papelera, la información deja de estar disponible para el asistente IA. {esAdmin ? 'Puedes ver y restaurar los archivos de todos los usuarios.' : 'Solo puedes ver los elementos que tú eliminaste.'}
         </p>
       </div>
