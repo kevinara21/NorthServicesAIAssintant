@@ -52,12 +52,13 @@ function normalizarUsuario(uid, data) {
 
 const verifyToken = async (req, res, next) => {
   const authHeader = req.headers.authorization;
+  const tokenQuery = typeof req.query?.token === 'string' ? req.query.token : null;
 
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  if ((!authHeader || !authHeader.startsWith('Bearer ')) && !tokenQuery) {
     return res.status(401).json({ ok: false, error: 'No autorizado. Token no proporcionado.' });
   }
 
-  const token = authHeader.split('Bearer ')[1];
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.split('Bearer ')[1] : tokenQuery;
 
   try {
     const { authAdmin } = require('../firebaseAdmin');

@@ -2,6 +2,39 @@
 @import url('./App.css');
 @import url('./auth.css');
 
+/* Browsers que dibujan su propio ojo para revelar contraseñas (Edge y
+   Chromium). Los formularios ya tienen su botón, así que se oculta el nativo
+   para no mostrar dos ojos. Cada selector va en su propia regla porque un
+   pseudo-elemento no soportado invalidaría toda la lista. */
+input[type="password"] {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+input[type="password"]::-ms-reveal {
+  display: none;
+}
+
+input[type="password"]::-ms-clear {
+  display: none;
+}
+
+input[type="password"]::-webkit-reveal-button {
+  display: none;
+}
+
+input[type="password"]::-webkit-password-reveal-button {
+  display: none;
+}
+
+input[type="password"]::reveal-icon {
+  display: none;
+}
+
+input[type="password"]::clear-icon {
+  display: none;
+}
+
 :root {
   /* ========== BRAND COLORS ========== */
   --color-primary: #DD2226;
@@ -11,6 +44,9 @@
   --color-primary-alpha10: rgba(221, 34, 38, 0.10);
   --color-primary-alpha20: rgba(221, 34, 38, 0.20);
   --color-primary-alpha50: rgba(221, 34, 38, 0.50);
+  /* Color de los enlaces subrayados (URL, correos y telefonos del chat). En
+     modo oscuro se usa un rojo mas saturado: el tono pastel se veia tenue. */
+  --color-link: #DD2226;
 
   /* ========== NEUTRAL PALETTE ========== */
   --color-black: #000000;
@@ -73,6 +109,9 @@
   /* ========== CONTAINER & LAYOUT ========== */
   --site-max-width: 1320px;
   --site-header-height: 80px;
+  /* Alto de la barra superior del dashboard. Se usa tambien para centrar el
+     boton de menu movil, asi que ambos valores no pueden desincronizarse. */
+  --dashboard-topbar-height: 76px;
 
   /* ========== TRANSITIONS ========== */
   --transition-fast: 0.2s cubic-bezier(0.16, 1, 0.3, 1);
@@ -108,6 +147,7 @@
   --color-app-bg: #0C0F14;
   --color-shell-bg: #0C0F14;
   --color-primary-text: #FF8A8D;
+  --color-link: #FF6B6F;
   --color-surface: #14171E;
   --color-surface-soft: #1A1E26;
   --color-surface-muted: #212630;
@@ -208,17 +248,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  width: 38px;
   min-height: 38px;
-  padding: 0 12px;
+  padding: 0;
   border: 1px solid var(--color-light-border);
   border-radius: 999px;
   background: var(--color-surface);
   color: var(--color-text-muted);
   font: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
   cursor: pointer;
   transition: color var(--transition-fast), border-color var(--transition-fast), background var(--transition-fast);
 }
@@ -231,13 +268,8 @@
 
 .theme-toggle svg {
   flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
-}
-
-.theme-toggle--icon {
-  width: 38px;
-  padding: 0;
+  width: 17px;
+  height: 17px;
 }
 
 .auth-theme-toggle {
@@ -245,17 +277,6 @@
   top: 18px;
   right: 18px;
   z-index: 30;
-}
-
-@media (max-width: 560px) {
-  .theme-toggle-label {
-    display: none;
-  }
-
-  .theme-toggle {
-    width: 38px;
-    padding: 0;
-  }
 }
 
 /* ========== GLOBAL RESET ========== */

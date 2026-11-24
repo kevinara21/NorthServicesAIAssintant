@@ -22,7 +22,8 @@ async function leerRespuestaInventario(respuesta) {
 //
 // Panel del Administrador para:
 //   - ver qué categorías puede consultar cada rol;
-//   - decidir qué roles entran al módulo de Starlink.
+//   - decidir qué roles entran al módulo de Starlink;
+//   - eliminar roles que ya no estén asignados a ningún usuario.
 //
 // Las categorías se crean al subir un archivo desde Archivos, y desde aquí se
 // les puede corregir el nombre, la descripción y la colección.
@@ -43,6 +44,9 @@ export default function GestionConocimiento({ token }) {
   const [guardandoEstado, setGuardandoEstado] = useState(null);
   const [borrandoCategoria, setBorrandoCategoria] = useState(false);
   const [pendienteDeBorrar, setPendienteDeBorrar] = useState(null);
+  const [rolPorEliminar, setRolPorEliminar] = useState(null);
+  const [rolMigrarA, setRolMigrarA] = useState('');
+  const [eliminandoRol, setEliminandoRol] = useState(null);
   // Actualización de la información de la página web de la empresa. El rastreo
   // corre en el backend y aquí solo se muestra el avance.
   const [estadoWeb, setEstadoWeb] = useState(null);
@@ -56,6 +60,7 @@ export default function GestionConocimiento({ token }) {
   const { notificarExito, notificarError } = useNotification();
 
   const cabeceras = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+  const normalizarClaveLocal = (valor) => String(valor || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
   // El modal solo edita: las categorías se crean al subir un archivo desde
   // Archivos, y su nombre se puede corregir en cualquier momento desde aquí.
@@ -320,6 +325,50 @@ export default function GestionConocimiento({ token }) {
       notificarError(error.message, { titulo: 'No se pudo guardar' });
     } finally {
       setGuardandoRol(null);
+    }
+  };
+
+  const confirmarEliminacionRol = async () => {
+    if (!rolPorEliminar) return;
+    const usuarios = Number(rolPorEliminar.usuarios || 0);
+    if (usuarios > 0 && !rolMigrarA) {
+      notificarError('Selecciona un rol destino para migrar los usuarios antes de eliminar.', { titulo: 'Migración requerida' });
+      return;
+    }
+
+    setEliminandoRol(rolPorEliminar.clave);
+    try {
+      // Se envía el nombre visible para que los mensajes de error del backend
+      // sean legibles; la clave normalizada sigue usándose para el estado local.
+      const respuesta = await apiFetch(`/api/admin/rag/permisos/${encodeURIComponent(rolPorEliminar.rol)}`, {
+        method: 'DELETE',
+        headers: cabeceras,
+        body: JSON.stringify(usuarios > 0 ? { migrarA: rolMigrarA } : {}),
+      });
+      const data = await respuesta.json();
+      if (!respuesta.ok) throw new Error(data.error || 'No se pudo eliminar el rol.');
+
+      const migrados = Number(data.migrados || 0);
+      const destinoClave = normalizarClaveLocal(data.migrarA || rolMigrarA);
+      setRoles((lista) => lista
+        .filter((rol) => rol.clave !== rolPorEliminar.clave)
+        .map((rol) => (
+          destinoClave && rol.clave === destinoClave
+            ? { ...rol, usuarios: Number(rol.usuarios || 0) + migrados }
+            : rol
+        )));
+      setBorrador((actual) => {
+        const copia = { ...actual };
+        delete copia[rolPorEliminar.clave];
+        return copia;
+      });
+      setRolPorEliminar(null);
+      setRolMigrarA('');
+      notificarExito(data.mensaje || 'Rol eliminado.', { titulo: 'Rol eliminado' });
+    } catch (error) {
+      notificarError(error.message, { titulo: 'No se pudo eliminar el rol' });
+    } finally {
+      setEliminandoRol(null);
     }
   };
 
@@ -643,6 +692,9 @@ const alternarActiva = async (categoria) => {
                 <strong className="panel-conocimiento__rol-nombre">
                   <FiShield aria-hidden="true" /> {rol.rol}
                 </strong>
+                <small className="panel-conocimiento__rol-detalle">
+                  {Number(rol.usuarios || 0)} usuario{Number(rol.usuarios || 0) === 1 ? '' : 's'}
+                </small>
                 {esAdmin && (
                   <small className="panel-conocimiento__rol-detalle panel-conocimiento__rol-detalle--admin">
                     Acceso total a todas las categorías de conocimeinto.
@@ -655,14 +707,25 @@ const alternarActiva = async (categoria) => {
                 )}
               </div>
               {!esAdmin && (
-                <button
-                  type="button"
-                  className="profile-primary-button"
-                  onClick={() => guardarRol(rol)}
-                  disabled={guardandoRol === rol.clave || !hayCambios(rol)}
-                >
-                  <FiCheck /> {guardandoRol === rol.clave ? 'Guardando…' : 'Guardar'}
-                </button>
+                <div className="panel-conocimiento__rol-acciones">
+                  <button
+                    type="button"
+                    className="panel-conocimiento__peligro-boton panel-conocimiento__rol-accion"
+                    onClick={() => { setRolPorEliminar(rol); setRolMigrarA(''); }}
+                    disabled={eliminandoRol === rol.clave}
+                    title={`Eliminar permisos del rol ${rol.rol}`}
+                  >
+                    <FiTrash2 aria-hidden="true" /> {eliminandoRol === rol.clave ? 'Eliminando…' : 'Eliminar rol'}
+                  </button>
+                  <button
+                    type="button"
+                    className="profile-primary-button panel-conocimiento__rol-accion"
+                    onClick={() => guardarRol(rol)}
+                    disabled={guardandoRol === rol.clave || !hayCambios(rol)}
+                  >
+                    <FiCheck aria-hidden="true" /> {guardandoRol === rol.clave ? 'Guardando…' : 'Guardar'}
+                  </button>
+                </div>
               )}
             </div>
 
@@ -821,6 +884,91 @@ const alternarActiva = async (categoria) => {
           </div>
         </div>
       )}
+
+      {rolPorEliminar && (() => {
+        const usuariosRol = Number(rolPorEliminar.usuarios || 0);
+        const rolesDestino = roles.filter((r) => r.clave !== rolPorEliminar.clave);
+        const cerrarModalRol = () => { setRolPorEliminar(null); setRolMigrarA(''); };
+        return (
+        <div
+          className="modal-overlay modal-monitoreo-pozo-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rol-eliminar-titulo"
+          onClick={(event) => { if (event.target === event.currentTarget) cerrarModalRol(); }}
+          onKeyDown={(event) => { if (event.key === 'Escape') cerrarModalRol(); }}
+        >
+          <div className="modal-monitoreo-pozo modal-monitoreo-pozo-confirmacion">
+            <header className="modal-monitoreo-pozo-header">
+              <div>
+                <span className="dashboard-eyebrow">Permisos por rol</span>
+                <h2 id="rol-eliminar-titulo" style={{ margin: '4px 0 0', color: '#fff', fontSize: 20 }}>
+                  Eliminar rol
+                </h2>
+              </div>
+              <button type="button" className="modal-monitoreo-pozo-close" onClick={cerrarModalRol} aria-label="Cerrar">
+                <FiX aria-hidden="true" />
+              </button>
+            </header>
+
+            <div className="modal-monitoreo-pozo-body">
+              <div className="papelera-confirmacion">
+                <span className="papelera-confirmacion-icono" aria-hidden="true">
+                  <FiAlertTriangle />
+                </span>
+                <div>
+                  <strong>¿Eliminar el rol “{rolPorEliminar.rol}”?</strong>
+                  {usuariosRol > 0 ? (
+                    <p>
+                      Hay <strong>{usuariosRol}</strong> usuario{usuariosRol === 1 ? '' : 's'} con este rol.
+                      Debes migrarlos a otro rol antes de eliminarlo.
+                    </p>
+                  ) : (
+                    <p>
+                      Se borrarán sus permisos de conocimiento, Starlink y Software y Manuales.
+                      Esta acción no se puede deshacer.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {usuariosRol > 0 && (
+                <label className="modal-monitoreo-pozo-field">
+                  Migrar usuarios a
+                  <select
+                    className="modal-monitoreo-pozo-input"
+                    value={rolMigrarA}
+                    onChange={(event) => setRolMigrarA(event.target.value)}
+                  >
+                    <option value="">Selecciona un rol destino</option>
+                    {rolesDestino.map((r) => (
+                      <option key={r.clave} value={r.rol}>{r.rol}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              <div className="modal-monitoreo-pozo-actions">
+                <button type="button" className="btn-monitoreo-pozo-cancel" onClick={cerrarModalRol}>
+                  <FiX aria-hidden="true" /> Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="panel-conocimiento__peligro-boton panel-conocimiento__peligro-boton--solido"
+                  disabled={eliminandoRol === rolPorEliminar.clave || (usuariosRol > 0 && !rolMigrarA)}
+                  onClick={confirmarEliminacionRol}
+                >
+                  <FiTrash2 aria-hidden="true" />
+                  {eliminandoRol === rolPorEliminar.clave
+                    ? 'Eliminando…'
+                    : usuariosRol > 0 ? 'Migrar y eliminar' : 'Sí, eliminar'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        );
+      })()}
     </div>
   );
 }

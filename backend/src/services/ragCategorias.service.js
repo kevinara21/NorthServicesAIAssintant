@@ -890,6 +890,83 @@ async function guardarPermisosRol(rol, { categorias = [], modulos = {} } = {}) {
   };
 }
 
+async function eliminarPermisosRol(rol, { migrarA = '' } = {}) {
+  const id = normalizarClave(rol);
+  if (!id) {
+    const error = new Error('El rol es obligatorio.');
+    error.status = 400;
+    throw error;
+  }
+  if (esAdministrador(id)) {
+    const error = new Error('El rol Administrador no se puede eliminar.');
+    error.status = 400;
+    throw error;
+  }
+
+  // Los roles del panel se derivan de los usuarios. Si alguien sigue teniendo
+  // este rol, borrar solo la configuración lo haría reaparecer al recargar.
+  const snapshot = await firestore.collection('users').get();
+  const usuariosConRol = [];
+  snapshot.forEach((documento) => {
+    const datos = documento.data() || {};
+    // Las bajas lógicas de versiones anteriores no cuentan como usuarios
+    // activos: esos registros ya no aparecen en el panel ni pueden entrar.
+    if (datos.eliminado === true || datos.estado === 'inactivo') return;
+    if (normalizarClave(datos.rol) === id) {
+      usuariosConRol.push({ ref: documento.ref, email: datos.email || documento.id });
+    }
+  });
+
+  let nombreDestino = '';
+  if (usuariosConRol.length) {
+    const destinoClave = normalizarClave(migrarA);
+    if (!destinoClave) {
+      const error = new Error(
+        `No se puede eliminar "${rol}" porque ${usuariosConRol.length} usuario${usuariosConRol.length === 1 ? '' : 's'} todavía tiene${usuariosConRol.length === 1 ? '' : 'n'} ese rol. Debes migrarlos a otro rol antes de eliminarlo.`
+      );
+      error.status = 409;
+      error.usuarios = usuariosConRol.length;
+      throw error;
+    }
+    if (destinoClave === id) {
+      const error = new Error('El rol de destino debe ser diferente al rol que quieres eliminar.');
+      error.status = 400;
+      throw error;
+    }
+
+    // Se conserva el nombre visible del rol destino tal como lo usa el sistema.
+    const { nombrePorClave } = await obtenerRolesConConteo();
+    nombreDestino = nombrePorClave.get(destinoClave) || String(migrarA).trim();
+    if (!nombreDestino) {
+      const error = new Error('El rol de destino no es válido.');
+      error.status = 400;
+      throw error;
+    }
+
+    for (let inicio = 0; inicio < usuariosConRol.length; inicio += LOTE_FIRESTORE) {
+      const lote = firestore.batch();
+      for (const usuario of usuariosConRol.slice(inicio, inicio + LOTE_FIRESTORE)) {
+        lote.set(usuario.ref, { rol: nombreDestino }, { merge: true });
+      }
+      await lote.commit();
+    }
+  }
+
+  await getDB().collection(COLECCION_PERMISOS).deleteOne({ _id: id });
+  invalidarCachePermisos(id);
+
+  if (usuariosConRol.length) {
+    return {
+      rol: id,
+      migrados: usuariosConRol.length,
+      migrarA: nombreDestino,
+      mensaje: `Se migraron ${usuariosConRol.length} usuario${usuariosConRol.length === 1 ? '' : 's'} a "${nombreDestino}" y se eliminó el rol "${rol}".`,
+    };
+  }
+
+  return { rol: id, mensaje: `Permisos del rol "${rol}" eliminados.` };
+}
+
 // Fuentes RAG habilitadas para un rol.
 //
 // - Las categorías COMPARTIDAS se agregan siempre, para todos los roles, sin
@@ -920,6 +997,12 @@ async function obtenerFuentesPermitidas(rol) {
       .map((categoria) => categoria.id)
   );
   marcadas.forEach((id) => permitidas.add(typeof id === 'string' ? id : id?.id));
+
+  // La categoría "software_y_manuales" puede quedar marcada en `categorias`
+  // de un rol aunque el módulo esté apagado. El flag del módulo manda: si no
+  // está habilitado, se elimina de la lista aunque venga de cualquier otra
+  // vía (marcada manualmente o compartida).
+  if (!puedeRecursos) permitidas.delete(CATEGORIA_RECURSOS);
 
   return categorias
     .filter((categoria) => permitidas.has(categoria.id))
@@ -955,19 +1038,36 @@ async function puedeAccederModulo(rol, modulo) {
 // ============================================================
 
 async function listarRolesExistentes() {
+  const { roles } = await obtenerRolesConConteo();
+  return roles.map((item) => item.rol);
+}
+
+async function obtenerRolesConConteo() {
   const snapshot = await firestore.collection('users').get();
-  const roles = new Set();
+  const conteoPorClave = new Map();
+  const nombrePorClave = new Map();
+
   snapshot.forEach((documento) => {
-    const rol = String(documento.data()?.rol || '').trim();
-    if (rol) roles.add(rol);
+    const datos = documento.data() || {};
+    if (datos.eliminado === true || datos.estado === 'inactivo') return;
+    const rol = String(datos.rol || '').trim();
+    const clave = normalizarClave(rol);
+    if (!rol || !clave) return;
+    if (!nombrePorClave.has(clave)) nombrePorClave.set(clave, rol);
+    conteoPorClave.set(clave, (conteoPorClave.get(clave) || 0) + 1);
   });
-  return [...roles].sort((a, b) => a.localeCompare(b, 'es'));
+
+  const roles = [...nombrePorClave.entries()]
+    .map(([clave, rol]) => ({ rol, clave, usuarios: conteoPorClave.get(clave) || 0 }))
+    .sort((a, b) => a.rol.localeCompare(b.rol, 'es'));
+
+  return { roles, conteoPorClave, nombrePorClave };
 }
 
 async function obtenerMatrizPermisos() {
-  const [categoriasBase, roles, indices] = await Promise.all([
+  const [categoriasBase, infoRoles, indices] = await Promise.all([
     listarCategorias({ incluirInactivas: true }),
-    listarRolesExistentes(),
+    obtenerRolesConConteo(),
     descubrirIndicesVectoriales(),
   ]);
   const indiceUnificado = rag.backendUnificadoActivo()
@@ -996,7 +1096,7 @@ async function obtenerMatrizPermisos() {
   );
 
   const permisos = await Promise.all(
-    roles.map(async (rol) => {
+    infoRoles.roles.map(async ({ rol, usuarios }) => {
       const configuracion = await obtenerPermisosRol(rol);
       return {
         rol,
@@ -1004,6 +1104,7 @@ async function obtenerMatrizPermisos() {
         categorias: configuracion.categorias,
         modulos: configuracion.modulos,
         configurado: configuracion.configurado,
+        usuarios,
       };
     })
   );
@@ -1189,6 +1290,7 @@ module.exports = {
   descubrirIndicesVectoriales,
   eliminarCategoria,
   eliminarPapeleraVacia,
+  eliminarPermisosRol,
   esAdministrador,
   esColeccionPapelera,
   listarCategorias,

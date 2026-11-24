@@ -57,6 +57,11 @@ function mapearFila(fila) {
 }
 
 async function buscarPorVector({ vector, categoriaIds, limite = LIMITE_POR_DEFECTO, umbral = UMBRAL }) {
+  // Un array vacío significa "el rol no tiene fuentes permitidas", no "buscar
+  // en todas". Sin este guard, un usuario sin permisos recibía documentos de
+  // software_y_manuales y de cualquier otra categoría.
+  if (Array.isArray(categoriaIds) && categoriaIds.length === 0) return [];
+
   const filtro = { activo: { $ne: false } };
   if (Array.isArray(categoriaIds) && categoriaIds.length) {
     filtro.categoriaId = { $in: categoriaIds };
@@ -80,6 +85,8 @@ async function buscarPorVector({ vector, categoriaIds, limite = LIMITE_POR_DEFEC
         archivoId: 1,
         recursoId: 1,
         manualId: 1,
+        versionId: 1,
+        version: 1,
         nombreManual: 1,
         titulo_seccion: 1,
         rutaTitulos: 1,
@@ -103,6 +110,8 @@ async function buscarPorVector({ vector, categoriaIds, limite = LIMITE_POR_DEFEC
 }
 
 async function buscarPorTexto({ pregunta, categoriaIds, limite = LIMITE_POR_DEFECTO }) {
+  if (Array.isArray(categoriaIds) && categoriaIds.length === 0) return [];
+
   const terminos = [...new Set(
     String(pregunta || '')
       .normalize('NFD')
@@ -129,6 +138,8 @@ async function buscarPorTexto({ pregunta, categoriaIds, limite = LIMITE_POR_DEFE
         archivoId: 1,
         recursoId: 1,
         manualId: 1,
+        versionId: 1,
+        version: 1,
         nombreManual: 1,
         titulo_seccion: 1,
         rutaTitulos: 1,
@@ -164,6 +175,11 @@ async function buscarPorTexto({ pregunta, categoriaIds, limite = LIMITE_POR_DEFE
 }
 
 async function buscarUnificado({ vectorConsulta, pregunta, categoriaIds, limite = LIMITE_POR_DEFECTO, umbral = UMBRAL }) {
+  //DENEGAR POR DEFECTO: si el backend calculó cero fuentes para el rol, no se
+  //consulta la colección unificada. `undefined` se deja sin filtrar solo para
+  //llamadas internas que no pasan lista de categorías.
+  if (Array.isArray(categoriaIds) && categoriaIds.length === 0) return [];
+
   if (vectorConsulta?.length) {
     try {
       return await buscarPorVector({ vector: vectorConsulta, categoriaIds, limite, umbral });
@@ -198,6 +214,7 @@ async function indexarVectores(vectores, { categoria } = {}) {
             totalFragmentos: vector.totalFragmentos || null,
             hashContenido: hashContenido(contenido),
             version: vector.versionArchivo || vector.version || null,
+            versionId: vector.versionId || null,
             nombreManual: vector.nombreManual || vector.nombreArchivo || 'Documento',
             titulo_seccion: vector.titulo_seccion || '',
             rutaTitulos: vector.rutaTitulos || '',
@@ -382,6 +399,21 @@ async function desactivarObsoletosPorArchivo(archivoId, versionVigente) {
   return { modificados: resultado.modifiedCount };
 }
 
+async function activarVersionArchivo(archivoId, versionVigente) {
+  if (!archivoId) return { modificados: 0 };
+  const [activar, desactivar] = await Promise.all([
+    getDB().collection(COLECCION).updateMany(
+      { archivoId, version: versionVigente },
+      { $set: { activo: true }, $unset: { desactivadoEn: '' } }
+    ),
+    getDB().collection(COLECCION).updateMany(
+      { archivoId, version: { $ne: versionVigente } },
+      { $set: { activo: false, desactivadoEn: new Date() } }
+    ),
+  ]);
+  return { activados: activar.modifiedCount || 0, desactivados: desactivar.modifiedCount || 0 };
+}
+
 async function eliminarPorArchivoVersion(archivoId, version) {
   if (!archivoId || !version) return { eliminados: 0 };
   const resultado = await getDB().collection(COLECCION).deleteMany({ archivoId, version });
@@ -427,6 +459,39 @@ async function eliminarPorRecurso(recursoId) {
   const [activos, papelera] = await Promise.all([
     getDB().collection(COLECCION).deleteMany({ recursoId }),
     getDB().collection(COLECCION_PAPELERA).deleteMany({ recursoId }),
+  ]);
+  return { eliminados: (activos.deletedCount || 0) + (papelera.deletedCount || 0) };
+}
+
+async function desactivarObsoletosPorRecurso(recursoId, versionVigente) {
+  if (!recursoId) return { modificados: 0 };
+  const resultado = await getDB().collection(COLECCION).updateMany(
+    { recursoId, version: { $ne: versionVigente } },
+    { $set: { activo: false, desactivadoEn: new Date() } }
+  );
+  return { modificados: resultado.modifiedCount };
+}
+
+async function activarVersionRecurso(recursoId, versionVigente) {
+  if (!recursoId) return { modificados: 0 };
+  const [activar, desactivar] = await Promise.all([
+    getDB().collection(COLECCION).updateMany(
+      { recursoId, version: versionVigente },
+      { $set: { activo: true }, $unset: { desactivadoEn: '' } }
+    ),
+    getDB().collection(COLECCION).updateMany(
+      { recursoId, version: { $ne: versionVigente } },
+      { $set: { activo: false, desactivadoEn: new Date() } }
+    ),
+  ]);
+  return { activados: activar.modifiedCount || 0, desactivados: desactivar.modifiedCount || 0 };
+}
+
+async function eliminarPorRecursoVersion(recursoId, version) {
+  if (!recursoId || !version) return { eliminados: 0 };
+  const [activos, papelera] = await Promise.all([
+    getDB().collection(COLECCION).deleteMany({ recursoId, version }),
+    getDB().collection(COLECCION_PAPELERA).deleteMany({ recursoId, version }),
   ]);
   return { eliminados: (activos.deletedCount || 0) + (papelera.deletedCount || 0) };
 }
@@ -512,6 +577,7 @@ module.exports = {
   desactivarPorCategoria,
   activarPorCategoria,
   desactivarObsoletosPorArchivo,
+  activarVersionArchivo,
   moverArchivoAPapelera,
   restaurarArchivoDesdePapelera,
   eliminarArchivoPermanente,
@@ -521,6 +587,9 @@ module.exports = {
   eliminarPorArchivoVersion,
   eliminarPorManual,
   eliminarPorRecurso,
+  desactivarObsoletosPorRecurso,
+  activarVersionRecurso,
+  eliminarPorRecursoVersion,
   eliminarPorCategoria,
   desactivarPorOrigen,
   eliminarPorOrigen,

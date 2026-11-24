@@ -2291,7 +2291,7 @@ app.put('/api/password/cambiar', verifyToken, async (req, res) => {
 app.post(
   '/api/admin/upload-recurso-unificado',
   verifyToken,
-  requireModuloRag('software_y_manuales'),
+  requireAdmin,
   uploadUnificado,
   async (req, res) => {
     try {
@@ -2359,17 +2359,31 @@ app.post(
           ? descripcion.trim()
           : `Manual técnico de ${nombre.trim()}`;
 
+      const versionIdRecurso = crypto.randomUUID();
+      const versionEtiqueta = version || 'v1.0';
+      const fechaVersion = new Date();
+
       // Un solo documento de Firestore representa el recurso completo, aunque
       // tenga instalador y manual. Así se muestran y descargan juntos.
       const recursoRef = await db.collection('recursos').add({
         nombre: nombre.trim(),
         descripcion: descripcionFinal,
-        version: version || 'v1.0',
+        version: versionEtiqueta,
+        versionActivaId: versionIdRecurso,
         activo: true,
         software: null,
         manual: null,
-        fechaPublicacion: new Date(),
+        versiones: [],
+        fechaPublicacion: fechaVersion,
+        // Quién publicó el recurso. Sirve para mostrarlo en la tarjeta y para
+        // que solo esa persona (o el Administrador) pueda borrarlo.
+        propietarioUid: req.user.uid,
+        propietarioNombre: nombreUsuarioActual(req.user),
+        propietarioEmail: req.user.email || null,
       });
+
+      let softwareData = null;
+      let manualData = null;
 
       // ========================================================
       // SOFTWARE
@@ -2391,12 +2405,11 @@ app.post(
             fileZip.filename
           );
 
-        await recursoRef.update({
-          software: {
-            nombreArchivo: fileZip.filename,
-            rutaLocal: rutaRelativa,
-          },
-        });
+        softwareData = {
+          nombreArchivo: fileZip.filename,
+          rutaLocal: rutaRelativa,
+        };
+        await recursoRef.update({ software: softwareData });
       }
 
       // ========================================================
@@ -2426,12 +2439,11 @@ app.post(
                 filePdf.filename
               );
 
-        await recursoRef.update({
-          manual: {
-            nombreArchivo: filePdf.filename,
-            rutaLocal: rutaRelativa,
-          },
-        });
+        manualData = {
+          nombreArchivo: filePdf.filename,
+          rutaLocal: rutaRelativa,
+        };
+        await recursoRef.update({ manual: manualData });
 
         // ------------------------------------------------------
         // EXTRAER PDF
@@ -2558,6 +2570,9 @@ const coleccionVectores = mongoDb.collection(categoriaIngesta.coleccion);
                 embedding:
                   vector,
 
+                version: version || 'v1.0',
+                versionId: versionIdRecurso,
+
                 fechaIndexacion:
                   new Date()
               };
@@ -2640,13 +2655,40 @@ const coleccionVectores = mongoDb.collection(categoriaIngesta.coleccion);
       // RESPUESTA
       // ========================================================
 
+      const versionEntrada = {
+        id: versionIdRecurso,
+        version: versionEtiqueta,
+        descripcion: descripcionFinal,
+        software: softwareData,
+        manual: manualData,
+        fechaPublicacion: fechaVersion,
+        propietarioUid: req.user.uid,
+        propietarioNombre: nombreUsuarioActual(req.user),
+        propietarioEmail: req.user.email || null,
+        activo: true,
+      };
+
+      await recursoRef.update({
+        versiones: [versionEntrada],
+        versionActivaId: versionIdRecurso,
+        software: softwareData,
+        manual: manualData,
+        descripcion: descripcionFinal,
+        version: versionEtiqueta,
+        fechaPublicacion: fechaVersion,
+      });
+
+      emitirEventoSistema({
+        tipo: 'recurso_subido',
+        mensaje: `Se publicó el software "${nombre.trim()}". Actualiza la página para ver los cambios.`,
+        entidad: 'recurso',
+        entidadId: recursoRef.id,
+        actorUid: req.user.uid,
+      });
       res.json({
         ok: true,
-
-        mensaje:
-          'Recurso publicado e indexado correctamente en la IA.',
-
-        idRecurso: recursoRef.id
+        mensaje: 'Recurso publicado e indexado correctamente en la IA.',
+        idRecurso: recursoRef.id,
       });
     } catch (error) {
       console.error(
@@ -2666,6 +2708,10 @@ const coleccionVectores = mongoDb.collection(categoriaIngesta.coleccion);
 // ============================================================
 // RECURSOS UNIFICADOS
 // ============================================================
+
+function puedeGestionarRecurso(user, recurso) {
+  return ragCategorias.esAdministrador(user?.rol) || Boolean(user?.uid && recurso?.propietarioUid === user.uid);
+}
 
 app.get('/api/recursos', verifyToken, async (req, res) => {
   try {
@@ -2718,12 +2764,58 @@ app.get('/api/recursos/:id/manual/download', verifyToken, (req, res) => {
   return descargarRecursoUnificado(req, res);
 });
 
+app.put('/api/admin/recursos/:id', verifyToken, requireModuloRag('software_y_manuales'), async (req, res) => {
+  try {
+    const referencia = db.collection('recursos').doc(req.params.id);
+    const documento = await referencia.get();
+    if (!documento.exists) return res.status(404).json({ ok: false, error: 'Recurso no encontrado.' });
+    const recurso = documento.data();
+
+    if (!puedeGestionarRecurso(req.user, recurso)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Solo la persona que subió el recurso o un administrador puede editarlo.',
+      });
+    }
+
+    if (typeof req.body?.descripcion !== 'string') {
+      return res.status(400).json({ ok: false, error: 'La descripción es obligatoria.' });
+    }
+    const descripcion = req.body.descripcion.trim();
+    if (!descripcion) return res.status(400).json({ ok: false, error: 'La descripción no puede quedar vacía.' });
+    if (descripcion.length > 1000) return res.status(400).json({ ok: false, error: 'La descripción no puede superar los 1000 caracteres.' });
+
+    await referencia.update({ descripcion, actualizadoEn: new Date() });
+    emitirEventoSistema({
+      tipo: 'recurso_editado',
+      mensaje: `Se actualizó la descripción de "${recurso.nombre || 'un recurso'}". Actualiza la página para ver los cambios.`,
+      entidad: 'recurso',
+      entidadId: req.params.id,
+      actorUid: req.user.uid,
+    });
+    res.json({ ok: true, mensaje: 'Descripción actualizada correctamente.', descripcion });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
 app.delete('/api/admin/recursos/:id', verifyToken, requireModuloRag('software_y_manuales'), async (req, res) => {
   try {
     const referencia = db.collection('recursos').doc(req.params.id);
     const documento = await referencia.get();
     if (!documento.exists) return res.status(404).json({ ok: false, error: 'Recurso no encontrado.' });
     const recurso = documento.data();
+
+    // Solo el Administrador o quien subió el recurso puede borrarlo. Los
+    // recursos antiguos sin propietario registrado quedan reservados al
+    // Administrador: no se puede demostrar quién los publicó.
+    if (!puedeGestionarRecurso(req.user, recurso)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Solo la persona que subió el recurso o un administrador puede eliminarlo.',
+      });
+    }
+
     // Los recursos se indexan en la categoría de software y manuales. Se lee
     // del documento, no del código, para que el borrado siga funcionando
     // aunque esa categoría se renombre.
@@ -2744,6 +2836,277 @@ app.delete('/api/admin/recursos/:id', verifyToken, requireModuloRag('software_y_
     }
     await referencia.delete();
     res.json({ ok: true, mensaje: 'Recurso eliminado correctamente.' });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+function normalizarVersionesRecurso(recurso, recursoId) {
+  if (Array.isArray(recurso.versiones) && recurso.versiones.length) return recurso.versiones;
+  const tieneContenido = recurso.software || recurso.manual;
+  if (!tieneContenido && !recurso.version) return [];
+  const versionId = recurso.versionActivaId || `legacy-${recursoId}`;
+  return [{
+    id: versionId,
+    version: recurso.version || 'v1.0',
+    descripcion: recurso.descripcion || '',
+    software: recurso.software || null,
+    manual: recurso.manual || null,
+    fechaPublicacion: recurso.fechaPublicacion || recurso.fechaCreacion || null,
+    propietarioUid: recurso.propietarioUid || null,
+    propietarioNombre: recurso.propietarioNombre || null,
+    propietarioEmail: recurso.propietarioEmail || null,
+    activo: true,
+  }];
+}
+
+function recursoConVersionActiva(recurso, recursoId) {
+  const versiones = normalizarVersionesRecurso(recurso, recursoId);
+  const activa = versiones.find((v) => v.id === recurso.versionActivaId) || versiones.find((v) => v.activo) || versiones[versiones.length - 1] || null;
+  return { versiones, activa };
+}
+
+app.get('/api/recursos/:id/versiones', verifyToken, async (req, res) => {
+  try {
+    if (req.user.estado !== 'activo') return res.status(403).json({ ok: false, error: 'Cuenta pendiente de aprobación.' });
+    const tieneAcceso = await ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales');
+    if (!tieneAcceso) return res.status(403).json({ ok: false, error: 'No tienes permiso para ver este recurso.' });
+    const doc = await db.collection('recursos').doc(req.params.id).get();
+    if (!doc.exists || doc.data().activo !== true) return res.status(404).json({ ok: false, error: 'Recurso no encontrado.' });
+    const recurso = doc.data();
+    const { versiones, activa } = recursoConVersionActiva(recurso, doc.id);
+    res.json({
+      ok: true,
+      recurso: { id: doc.id, nombre: recurso.nombre, versionActivaId: activa?.id || recurso.versionActivaId || null },
+      versiones: versiones.map((v) => ({ ...v, activo: v.id === (activa?.id || recurso.versionActivaId) })),
+    });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.post('/api/recursos/:id/versiones', verifyToken, requireAdmin, uploadUnificado, async (req, res) => {
+  try {
+    const referencia = db.collection('recursos').doc(req.params.id);
+    const doc = await referencia.get();
+    if (!doc.exists || doc.data().activo !== true) return res.status(404).json({ ok: false, error: 'Recurso no encontrado.' });
+    const recurso = doc.data();
+    if (!puedeGestionarRecurso(req.user, recurso)) return res.status(403).json({ ok: false, error: 'Solo la persona que subió el recurso o un administrador puede agregar versiones.' });
+
+    const archivos = req.files || {};
+    if (!archivos.zip && !archivos.pdf) return res.status(400).json({ ok: false, error: 'Debes adjuntar un archivo PDF o un instalador para la nueva versión.' });
+    const versionEtiqueta = String(req.body.version || '').trim();
+    if (!versionEtiqueta) return res.status(400).json({ ok: false, error: 'La versión es obligatoria.' });
+
+    const { versiones } = recursoConVersionActiva(recurso, doc.id);
+    if (versiones.some((v) => String(v.version).toLowerCase() === versionEtiqueta.toLowerCase())) {
+      return res.status(400).json({ ok: false, error: 'Ya existe una versión con ese nombre en este recurso.' });
+    }
+
+    const versionId = crypto.randomUUID();
+    const fechaVersion = new Date();
+    const nombreSlug = crearSlug(recurso.nombre);
+    const soloManual = Boolean(archivos.pdf && archivos.pdf[0] && !archivos.zip);
+    const versionSlug = (soloManual ? versionEtiqueta : versionEtiqueta).toLowerCase().replace(/\s+/g, '');
+    const descripcionFinal = String(req.body.descripcion || recurso.descripcion || `Manual técnico de ${recurso.nombre}`).trim() || recurso.descripcion || '';
+
+    let softwareData = null;
+    let manualData = null;
+
+    if (archivos.zip && archivos.zip[0]) {
+      const fileZip = archivos.zip[0];
+      softwareData = { nombreArchivo: fileZip.filename, rutaLocal: path.join('storage', 'software', nombreSlug, versionSlug, fileZip.filename) };
+    }
+    if (archivos.pdf && archivos.pdf[0]) {
+      const filePdf = archivos.pdf[0];
+      manualData = {
+        nombreArchivo: filePdf.filename,
+        rutaLocal: soloManual
+          ? path.join('storage', 'manuals', nombreSlug, versionSlug, filePdf.filename)
+          : path.join('storage', 'manuals', nombreSlug, versionSlug, filePdf.filename),
+      };
+
+      const buffer = await fs.promises.readFile(filePdf.path);
+      const preparadoManual = await prepararContenidoIndexable({ buffer, nombreArchivo: filePdf.filename, extension: '.pdf' });
+      const textoExtraido = preparadoManual.texto;
+      if (!textoExtraido || !textoExtraido.trim()) throw new Error('No se pudo extraer texto del PDF.');
+      const bloques = prepararFragmentos(preparadoManual);
+      if (!bloques.length) throw new Error('El PDF no contiene suficiente texto para indexarlo.');
+
+      const categoriaIngesta = await ragCategorias.obtenerOCrearCategoriaRecursos(req.user?.uid);
+      const mongoDb = getDB();
+      const coleccionVectores = mongoDb.collection(categoriaIngesta.coleccion);
+      const resultados = await procesarConcurrencia(bloques, EMBEDDING_CONCURRENCY, async (fragmento, indice) => ({
+        recursoId: req.params.id,
+        nombreManual: recurso.nombre,
+        titulo_seccion: tituloSeccionDelFragmento(fragmento, recurso.nombre, indice, bloques.length),
+        rutaTitulos: fragmento.rutaTitulos || '',
+        pagina: fragmento.pagina ?? null,
+        indiceFragmento: indice + 1,
+        totalFragmentos: bloques.length,
+        formatoContenido: preparadoManual.formato,
+        fuenteParser: preparadoManual.fuenteParser,
+        modeloParser: preparadoManual.modeloParser || null,
+        contenido_texto: fragmento.texto,
+        embedding: await generarEmbedding(fragmento.texto),
+        version: versionEtiqueta,
+        versionId,
+        fechaIndexacion: new Date(),
+      }));
+      const documentosValidos = resultados.filter((r) => r && !r.error && Array.isArray(r.embedding));
+      if (!documentosValidos.length) throw new Error('No se pudo generar ningún embedding para el PDF.');
+      if (rag.backendUnificadoActivo()) {
+        await rag.indexarVectores(documentosValidos, { categoria: categoriaIngesta });
+        await rag.activarVersionRecurso(req.params.id, versionEtiqueta);
+      } else {
+        await coleccionVectores.insertMany(documentosValidos, { ordered: false });
+        rag.indexarVectores(documentosValidos, { categoria: categoriaIngesta })
+          .then(() => rag.activarVersionRecurso(req.params.id, versionEtiqueta))
+          .catch((error) => console.error(`[RAG] No se pudo copiar a rag_documents: ${error.message}`));
+      }
+      await referencia.update({ categoriaId: categoriaIngesta.id, categoriaNombre: categoriaIngesta.nombre, categoriaColeccion: categoriaIngesta.coleccion });
+    } else {
+      // No hay manual nuevo: desactivar vectores de versiones anteriores del recurso para que la IA no mezcle.
+      if (rag.backendUnificadoActivo()) await rag.desactivarObsoletosPorRecurso(req.params.id, '__ninguna__');
+    }
+
+    const nuevaVersion = {
+      id: versionId,
+      version: versionEtiqueta,
+      descripcion: descripcionFinal,
+      software: softwareData,
+      manual: manualData,
+      fechaPublicacion: fechaVersion,
+      propietarioUid: req.user.uid,
+      propietarioNombre: nombreUsuarioActual(req.user),
+      propietarioEmail: req.user.email || null,
+      activo: true,
+    };
+
+    const versionesActualizadas = versiones.map((v) => ({ ...v, activo: false }));
+    versionesActualizadas.push(nuevaVersion);
+
+    await referencia.update({
+      versiones: versionesActualizadas,
+      versionActivaId: versionId,
+      version: versionEtiqueta,
+      descripcion: descripcionFinal,
+      software: softwareData,
+      manual: manualData,
+      fechaPublicacion: fechaVersion,
+      actualizadoEn: new Date(),
+    });
+
+    emitirEventoSistema({
+      tipo: 'recurso_version_creada',
+      mensaje: `Se publicó una nueva versión de "${recurso.nombre}" (${versionEtiqueta}). Actualiza la página para ver los cambios.`,
+      entidad: 'recurso',
+      entidadId: req.params.id,
+      actorUid: req.user.uid,
+    });
+
+    res.json({ ok: true, mensaje: 'Nueva versión publicada e indexada correctamente.', version: nuevaVersion });
+  } catch (error) {
+    console.error('Error al crear versión de recurso:', error);
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.put('/api/recursos/:id/versiones/:versionId/activar', verifyToken, requireModuloRag('software_y_manuales'), async (req, res) => {
+  try {
+    const referencia = db.collection('recursos').doc(req.params.id);
+    const doc = await referencia.get();
+    if (!doc.exists || doc.data().activo !== true) return res.status(404).json({ ok: false, error: 'Recurso no encontrado.' });
+    const recurso = doc.data();
+    if (!puedeGestionarRecurso(req.user, recurso)) return res.status(403).json({ ok: false, error: 'No tienes permiso para cambiar la versión activa.' });
+    const { versiones } = recursoConVersionActiva(recurso, doc.id);
+    const objetivo = versiones.find((v) => v.id === req.params.versionId);
+    if (!objetivo) return res.status(404).json({ ok: false, error: 'Versión no encontrada.' });
+
+    const versionesActualizadas = versiones.map((v) => ({ ...v, activo: v.id === objetivo.id }));
+    await referencia.update({
+      versiones: versionesActualizadas,
+      versionActivaId: objetivo.id,
+      version: objetivo.version || recurso.version,
+      descripcion: objetivo.descripcion || recurso.descripcion || '',
+      software: objetivo.software || null,
+      manual: objetivo.manual || null,
+      actualizadoEn: new Date(),
+    });
+
+    if (rag.backendUnificadoActivo()) {
+      await rag.activarVersionRecurso(req.params.id, objetivo.version);
+    }
+
+    emitirEventoSistema({
+      tipo: 'recurso_version_activada',
+      mensaje: `Se cambió la versión activa de "${recurso.nombre}" a ${objetivo.version}. Actualiza la página para ver los cambios.`,
+      entidad: 'recurso',
+      entidadId: req.params.id,
+      actorUid: req.user.uid,
+    });
+
+    res.json({ ok: true, mensaje: `Versión ${objetivo.version} activada correctamente.` });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.delete('/api/recursos/:id/versiones/:versionId', verifyToken, requireModuloRag('software_y_manuales'), async (req, res) => {
+  try {
+    const referencia = db.collection('recursos').doc(req.params.id);
+    const doc = await referencia.get();
+    if (!doc.exists || doc.data().activo !== true) return res.status(404).json({ ok: false, error: 'Recurso no encontrado.' });
+    const recurso = doc.data();
+    if (!puedeGestionarRecurso(req.user, recurso)) return res.status(403).json({ ok: false, error: 'No tienes permiso para eliminar versiones.' });
+    const { versiones, activa } = recursoConVersionActiva(recurso, doc.id);
+    const objetivo = versiones.find((v) => v.id === req.params.versionId);
+    if (!objetivo) return res.status(404).json({ ok: false, error: 'Versión no encontrada.' });
+    if (versiones.length <= 1) return res.status(400).json({ ok: false, error: 'No puedes eliminar la única versión del recurso.' });
+
+    const raiz = path.resolve(__dirname, '../storage');
+    for (const archivo of [objetivo.software, objetivo.manual]) {
+      if (!archivo?.rutaLocal) continue;
+      const rutaArchivo = path.resolve(__dirname, '..', archivo.rutaLocal);
+      await eliminarArchivoYCarpetasVacias(rutaArchivo, raiz).catch(() => {});
+    }
+
+    if (rag.backendUnificadoActivo()) {
+      await rag.eliminarPorRecursoVersion(req.params.id, objetivo.version);
+    } else {
+      const { categoria } = await coleccionesDeCategoria(recurso);
+      const coleccionRecurso = categoria?.coleccion || (await ragCategorias.obtenerCategoria('software_y_manuales'))?.coleccion;
+      if (coleccionRecurso) await getDB().collection(coleccionRecurso).deleteMany({ recursoId: req.params.id, version: objetivo.version }).catch(() => {});
+      rag.eliminarPorRecursoVersion(req.params.id, objetivo.version).catch(() => {});
+    }
+
+    const restantes = versiones.filter((v) => v.id !== objetivo.id);
+    let nuevaActiva = activa && activa.id !== objetivo.id ? activa : restantes[restantes.length - 1];
+    const versionesActualizadas = restantes.map((v) => ({ ...v, activo: v.id === nuevaActiva.id }));
+
+    await referencia.update({
+      versiones: versionesActualizadas,
+      versionActivaId: nuevaActiva.id,
+      version: nuevaActiva.version || '',
+      descripcion: nuevaActiva.descripcion || '',
+      software: nuevaActiva.software || null,
+      manual: nuevaActiva.manual || null,
+      actualizadoEn: new Date(),
+    });
+
+    if (rag.backendUnificadoActivo()) {
+      await rag.activarVersionRecurso(req.params.id, nuevaActiva.version);
+    }
+
+    emitirEventoSistema({
+      tipo: 'recurso_version_eliminada',
+      mensaje: `Se eliminó una versión de "${recurso.nombre}". Actualiza la página para ver los cambios.`,
+      entidad: 'recurso',
+      entidadId: req.params.id,
+      actorUid: req.user.uid,
+    });
+
+    res.json({ ok: true, mensaje: `Versión ${objetivo.version} eliminada correctamente.` });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
   }
@@ -3117,6 +3480,49 @@ app.delete('/api/admin/manuales/:id', verifyToken, requireAdmin, async (req, res
 // ARCHIVOS COLABORATIVOS E INDEXACIÓN RAG
 // ============================================================
 
+// Eventos en vivo para usuarios activos (SSE).
+const clientesEventos = new Set();
+
+function formatearNombreRol(rol = '') {
+  return String(rol)
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((palabra) => (palabra.length <= 4 && palabra === palabra.toLowerCase() ? palabra.toUpperCase() : palabra.charAt(0).toUpperCase() + palabra.slice(1).toLowerCase()))
+    .join(' ');
+}
+
+function emitirEventoSistema(evento) {
+  const payload = `data: ${JSON.stringify({ ...evento, fecha: new Date().toISOString() })}\n\n`;
+  for (const cliente of clientesEventos) {
+    try {
+      cliente.write(payload);
+    } catch {
+      clientesEventos.delete(cliente);
+    }
+  }
+}
+
+app.get('/api/eventos', verifyToken, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+  res.write(`data: ${JSON.stringify({ tipo: 'conectado', fecha: new Date().toISOString() })}\n\n`);
+
+  const cliente = res;
+  clientesEventos.add(cliente);
+  const heartbeat = setInterval(() => {
+    try { res.write(': ping\n\n'); } catch { /* noop */ }
+  }, 30000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    clientesEventos.delete(cliente);
+  });
+});
+
 function usuarioActivo(req, res) {
   if (req.user.estado !== 'activo') {
     res.status(403).json({ ok: false, error: 'Cuenta pendiente de aprobación.' });
@@ -3142,6 +3548,7 @@ app.post('/api/archivos', verifyToken, (req, res, next) => {
     });
 
     const rutaLocal = path.relative(path.join(__dirname, '..'), req.file.path);
+    const versionArchivoActual = crypto.randomUUID();
     referencia = await db.collection('archivos').add({
       nombre: String(req.body.nombre || path.parse(req.file.originalname).name).trim(),
       nombreArchivo: req.file.originalname,
@@ -3160,6 +3567,19 @@ app.post('/api/archivos', verifyToken, (req, res, next) => {
       propietarioEmail: req.user.email,
       activo: true,
       estadoIndexacion: 'pendiente',
+      versionArchivoActual,
+      versiones: [{
+        id: versionArchivoActual,
+        nombreArchivo: req.file.originalname,
+        rutaLocal,
+        tipoMime: req.file.mimetype || 'application/octet-stream',
+        tamano: req.file.size,
+        extension: path.extname(req.file.originalname || '').toLowerCase(),
+        fechaCreacion: new Date(),
+        propietarioUid: req.user.uid,
+        propietarioNombre: [req.user.nombre, req.user.apellido].filter(Boolean).join(' ') || req.user.email,
+        activo: true,
+      }],
       fechaCreacion: new Date(),
     });
 
@@ -3176,6 +3596,8 @@ app.post('/api/archivos', verifyToken, (req, res, next) => {
 
     const resultados = await procesarConcurrencia(bloques, EMBEDDING_CONCURRENCY, async (fragmento, indice) => ({
       archivoId: referencia.id,
+      versionArchivo: versionArchivoActual,
+      versionId: versionArchivoActual,
       nombreArchivo: req.file.originalname,
       nombreManual: String(req.body.nombre || path.parse(req.file.originalname).name).trim(),
       titulo_seccion: tituloSeccionDelFragmento(fragmento, req.file.originalname, indice, bloques.length),
@@ -3207,6 +3629,13 @@ app.post('/api/archivos', verifyToken, (req, res, next) => {
         .catch((error) => console.error(`[RAG] No se pudo copiar a rag_documents: ${error.message}`));
     }
     await referencia.update({ estadoIndexacion: 'completada', fragmentosIndexados: vectores.length, actualizadoEn: new Date() });
+    emitirEventoSistema({
+      tipo: 'archivo_subido',
+      mensaje: `Se subió el archivo "${String(req.body.nombre || path.parse(req.file.originalname).name).trim()}". Actualiza la página para ver los cambios.`,
+      entidad: 'archivo',
+      entidadId: referencia.id,
+      actorUid: req.user.uid,
+    });
     res.status(201).json({
       ok: true,
       archivo: { id: referencia.id, categoriaId: categoria.id, categoriaNombre: categoria.nombre },
@@ -3390,6 +3819,34 @@ app.post(
       }
 
       const rutaLocal = path.relative(path.join(__dirname, '..'), req.file.path);
+      const versionesPrevias = Array.isArray(archivoAnterior.versiones) && archivoAnterior.versiones.length
+        ? archivoAnterior.versiones
+        : [{
+            id: archivoAnterior.versionArchivoActual || crypto.randomUUID(),
+            nombreArchivo: archivoAnterior.nombreArchivo,
+            rutaLocal: archivoAnterior.rutaLocal,
+            tipoMime: archivoAnterior.tipoMime || 'application/octet-stream',
+            tamano: archivoAnterior.tamano || 0,
+            extension: archivoAnterior.extension || '',
+            fechaCreacion: archivoAnterior.fechaCreacion || archivoAnterior.actualizadoEn || new Date(),
+            propietarioUid: archivoAnterior.propietarioUid || null,
+            propietarioNombre: archivoAnterior.propietarioNombre || null,
+            activo: true,
+          }];
+      const versionesActualizadas = versionesPrevias.map((v) => ({ ...v, activo: false }));
+      versionesActualizadas.push({
+        id: versionNueva,
+        nombreArchivo,
+        rutaLocal,
+        tipoMime: req.file.mimetype || 'application/octet-stream',
+        tamano: req.file.size,
+        extension: extensionNueva,
+        fechaCreacion: new Date(),
+        propietarioUid: req.user.uid,
+        propietarioNombre: nombreUsuarioActual(req.user),
+        activo: true,
+      });
+
       await referencia.update({
         nombreArchivo,
         rutaLocal,
@@ -3400,6 +3857,8 @@ app.post(
         fragmentosIndexados: vectoresNuevos.length,
         fuenteParser: preparado.fuenteParser,
         modeloParser: preparado.modeloParser || null,
+        versionArchivoActual: versionNueva,
+        versiones: versionesActualizadas,
         actualizadoEn: new Date(),
         actualizadoPor: req.user.uid,
         actualizadoPorNombre: nombreUsuarioActual(req.user),
@@ -3423,6 +3882,13 @@ app.post(
         }
       }
 
+      emitirEventoSistema({
+        tipo: 'archivo_actualizado',
+        mensaje: `Se actualizó el archivo "${nombre}". Actualiza la página para ver los cambios.`,
+        entidad: 'archivo',
+        entidadId: req.params.id,
+        actorUid: req.user.uid,
+      });
       res.json({
         ok: true,
         archivo: { id: req.params.id, nombreArchivo, categoriaId: categoria.id },
@@ -3803,6 +4269,163 @@ app.delete('/api/archivos/:id', verifyToken, async (req, res) => {
   }
 });
 
+function normalizarVersionesArchivo(item, archivoId) {
+  if (Array.isArray(item.versiones) && item.versiones.length) return item.versiones;
+  return [{
+    id: item.versionArchivoActual || `legacy-${archivoId}`,
+    nombreArchivo: item.nombreArchivo,
+    rutaLocal: item.rutaLocal,
+    tipoMime: item.tipoMime || 'application/octet-stream',
+    tamano: item.tamano || 0,
+    extension: item.extension || '',
+    fechaCreacion: item.fechaCreacion || item.actualizadoEn || null,
+    propietarioUid: item.propietarioUid || null,
+    propietarioNombre: item.propietarioNombre || null,
+    activo: true,
+  }];
+}
+
+app.get('/api/archivos/:id/versiones', verifyToken, async (req, res) => {
+  try {
+    if (!usuarioActivo(req, res)) return;
+    const doc = await db.collection('archivos').doc(req.params.id).get();
+    if (!doc.exists || doc.data().activo !== true || doc.data().eliminado === true) return res.status(404).json({ ok: false, error: 'Archivo no encontrado.' });
+    const item = doc.data();
+    const permitidas = await ragCategorias.obtenerFuentesPermitidas(req.user.rol);
+    const permitidasIds = new Set(permitidas.map((c) => c.id));
+    if (!puedeVerArchivoEnCategoria(item, permitidasIds) && !puedeGestionarArchivo(req.user, item)) {
+      return res.status(403).json({ ok: false, error: 'No tienes acceso a este archivo.' });
+    }
+    const versiones = normalizarVersionesArchivo(item, doc.id);
+    const activaId = item.versionArchivoActual || versiones.find((v) => v.activo)?.id || versiones[versiones.length - 1]?.id;
+    res.json({
+      ok: true,
+      archivo: { id: doc.id, nombre: item.nombre, versionArchivoActual: activaId },
+      versiones: versiones.map((v) => ({ ...v, activo: v.id === activaId })),
+    });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.put('/api/archivos/:id/versiones/:versionId/activar', verifyToken, async (req, res) => {
+  try {
+    if (!usuarioActivo(req, res)) return;
+    const referencia = db.collection('archivos').doc(req.params.id);
+    const doc = await referencia.get();
+    if (!doc.exists || doc.data().activo !== true || doc.data().eliminado === true) return res.status(404).json({ ok: false, error: 'Archivo no encontrado.' });
+    const item = doc.data();
+    if (!puedeGestionarArchivo(req.user, item)) return res.status(403).json({ ok: false, error: 'Solo la persona que subió el archivo o un administrador puede cambiar versiones.' });
+
+    const versiones = normalizarVersionesArchivo(item, doc.id);
+    const objetivo = versiones.find((v) => v.id === req.params.versionId);
+    if (!objetivo) return res.status(404).json({ ok: false, error: 'Versión no encontrada.' });
+
+    const versionesActualizadas = versiones.map((v) => ({ ...v, activo: v.id === objetivo.id }));
+    await referencia.update({
+      versionArchivoActual: objetivo.id,
+      versiones: versionesActualizadas,
+      nombreArchivo: objetivo.nombreArchivo,
+      rutaLocal: objetivo.rutaLocal,
+      tipoMime: objetivo.tipoMime || item.tipoMime,
+      tamano: objetivo.tamano || 0,
+      extension: objetivo.extension || item.extension || '',
+      actualizadoEn: new Date(),
+      actualizadoPor: req.user.uid,
+      actualizadoPorNombre: nombreUsuarioActual(req.user),
+    });
+
+    if (rag.backendUnificadoActivo()) {
+      await rag.activarVersionArchivo(req.params.id, objetivo.id);
+    } else {
+      const { categoria, activa } = await coleccionesDeCategoria(item);
+      if (categoria && activa) {
+        const coleccionVectores = getDB().collection(activa);
+        await coleccionVectores.updateMany({ archivoId: req.params.id, versionArchivo: objetivo.id }, { $set: { activo: true } }).catch(() => {});
+        await coleccionVectores.updateMany({ archivoId: req.params.id, versionArchivo: { $ne: objetivo.id } }, { $set: { activo: false } }).catch(() => {});
+      }
+      rag.activarVersionArchivo(req.params.id, objetivo.id).catch(() => {});
+    }
+
+    emitirEventoSistema({
+      tipo: 'archivo_version_activada',
+      mensaje: `Se cambió la versión activa de "${item.nombre || item.nombreArchivo}". Actualiza la página para ver los cambios.`,
+      entidad: 'archivo',
+      entidadId: req.params.id,
+      actorUid: req.user.uid,
+    });
+
+    res.json({ ok: true, mensaje: 'Versión activada correctamente.' });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.delete('/api/archivos/:id/versiones/:versionId', verifyToken, async (req, res) => {
+  try {
+    if (!usuarioActivo(req, res)) return;
+    const referencia = db.collection('archivos').doc(req.params.id);
+    const doc = await referencia.get();
+    if (!doc.exists || doc.data().activo !== true || doc.data().eliminado === true) return res.status(404).json({ ok: false, error: 'Archivo no encontrado.' });
+    const item = doc.data();
+    if (!puedeGestionarArchivo(req.user, item)) return res.status(403).json({ ok: false, error: 'Solo la persona que subió el archivo o un administrador puede eliminar versiones.' });
+
+    const versiones = normalizarVersionesArchivo(item, doc.id);
+    if (versiones.length <= 1) return res.status(400).json({ ok: false, error: 'No puedes eliminar la única versión del archivo.' });
+    const objetivo = versiones.find((v) => v.id === req.params.versionId);
+    if (!objetivo) return res.status(404).json({ ok: false, error: 'Versión no encontrada.' });
+
+    const raizArchivos = path.resolve(__dirname, '../storage/archivos');
+    if (objetivo.rutaLocal) {
+      const rutaArchivo = path.resolve(__dirname, '..', objetivo.rutaLocal);
+      await eliminarArchivoYCarpetasVacias(rutaArchivo, raizArchivos).catch(() => {});
+    }
+
+    if (rag.backendUnificadoActivo()) {
+      await rag.eliminarPorArchivoVersion(req.params.id, objetivo.id);
+    } else {
+      const { categoria, activa } = await coleccionesDeCategoria(item);
+      if (categoria && activa) {
+        await getDB().collection(activa).deleteMany({ archivoId: req.params.id, versionArchivo: objetivo.id }).catch(() => {});
+      }
+      rag.eliminarPorArchivoVersion(req.params.id, objetivo.id).catch(() => {});
+    }
+
+    const restantes = versiones.filter((v) => v.id !== objetivo.id);
+    const activaId = item.versionArchivoActual;
+    let nuevaActiva = activaId !== objetivo.id ? restantes.find((v) => v.id === activaId) : null;
+    if (!nuevaActiva) nuevaActiva = restantes[restantes.length - 1];
+    const versionesActualizadas = restantes.map((v) => ({ ...v, activo: v.id === nuevaActiva.id }));
+
+    await referencia.update({
+      versiones: versionesActualizadas,
+      versionArchivoActual: nuevaActiva.id,
+      nombreArchivo: nuevaActiva.nombreArchivo,
+      rutaLocal: nuevaActiva.rutaLocal,
+      tipoMime: nuevaActiva.tipoMime || item.tipoMime,
+      tamano: nuevaActiva.tamano || 0,
+      extension: nuevaActiva.extension || item.extension || '',
+      actualizadoEn: new Date(),
+    });
+
+    if (rag.backendUnificadoActivo()) {
+      await rag.activarVersionArchivo(req.params.id, nuevaActiva.id);
+    }
+
+    emitirEventoSistema({
+      tipo: 'archivo_version_eliminada',
+      mensaje: `Se eliminó una versión de "${item.nombre || item.nombreArchivo}". Actualiza la página para ver los cambios.`,
+      entidad: 'archivo',
+      entidadId: req.params.id,
+      actorUid: req.user.uid,
+    });
+
+    res.json({ ok: true, mensaje: 'Versión eliminada correctamente.' });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
 app.post('/api/archivos/lote/eliminar', verifyToken, async (req, res) => {
   try {
     if (!usuarioActivo(req, res)) return;
@@ -3812,13 +4435,22 @@ app.post('/api/archivos/lote/eliminar', verifyToken, async (req, res) => {
     for (const id of ids) resultados.push(await moverArchivoAPapelera(id, req.user));
     const procesados = resultados.filter((item) => item.ok).length;
     const fallidos = resultados.filter((item) => !item.ok);
+    const partes = [];
+    if (procesados) {
+      partes.push(`${procesados} archivo${procesados === 1 ? '' : 's'} enviado${procesados === 1 ? '' : 's'} a la papelera. El contenido no estará disponible para la IA.`);
+    } else {
+      partes.push('No se pudo enviar ningún archivo a la papelera.');
+    }
+    if (fallidos.length) {
+      const motivos = fallidos.slice(0, 3).map((item) => String(item.error || 'Error desconocido').replace(/[.;]+$/, '')).join('; ');
+      partes.push(`${fallidos.length} archivo${fallidos.length === 1 ? '' : 's'} no se pudo${fallidos.length === 1 ? '' : 'n'} enviar${fallidos.length === 1 ? '' : 'n'}${motivos ? `: ${motivos}` : ''}.`);
+    }
     res.json({
-      ok: true,
+      ok: procesados > 0 && fallidos.length === 0,
       procesados,
       fallidos,
-      mensaje: procesados
-        ? `${procesados} archivo${procesados === 1 ? '' : 's'} enviado${procesados === 1 ? '' : 's'} a la papelera. El contenido no estará disponible para la IA.`
-        : 'No se pudo enviar ningún archivo a la papelera.',
+      mensaje: partes.join(' '),
+      error: fallidos.length ? 'Algunos archivos no pudieron enviarse a la papelera.' : undefined,
     });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
@@ -4789,6 +5421,11 @@ app.post(
           req.user.rol
         );
 
+      // Defensa en profundidad: además de filtrar en la consulta, se filtran
+      // las filas devueltas. Así un documento mal indexado o un cambio de
+      // permisos reciente no puede filtrarse por el RAG unificado.
+      const idsFuentesAutorizadas = new Set(fuentesAutorizadas.map((fuente) => fuente.id));
+
       log.debug(
         `Fuentes autorizadas en ${Date.now() - inicioMongo} ms`
       );
@@ -5005,7 +5642,9 @@ const filasInventario = resultadosInventario.map((fila) => ({
       );
 
       const filasContexto = [
-        ...resultadosPorFuente.flat(),
+        ...resultadosPorFuente
+          .flat()
+          .filter((fila) => idsFuentesAutorizadas.has(fila.categoriaId)),
         ...filasInventario,
         ...resultadosWeb
       ];
@@ -6448,6 +7087,13 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
         categorias: (await ragCategorias.listarCategorias({ incluirInactivas: true })).map((categoria) => categoria.id),
         modulos: { starlink: true, software_y_manuales: true },
       });
+      emitirEventoSistema({
+        tipo: 'rol_actualizado',
+        mensaje: `Se actualizaron los permisos del rol "${formatearNombreRol(rol)}". Actualiza la página para ver los cambios.`,
+        entidad: 'rol',
+        entidadId: rol,
+        actorUid: req.user.uid,
+      });
       return res.json({
         ok: true,
         rol: guardadoAdmin.rol,
@@ -6463,6 +7109,13 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
         software_y_manuales: req.body?.modulos?.software_y_manuales === true,
       },
     });
+    emitirEventoSistema({
+      tipo: 'rol_actualizado',
+      mensaje: `Se actualizaron los permisos del rol "${formatearNombreRol(rol)}". Actualiza la página para ver los cambios.`,
+      entidad: 'rol',
+      entidadId: rol,
+      actorUid: req.user.uid,
+    });
     res.json({
       ok: true,
       rol: guardado.rol,
@@ -6474,6 +7127,20 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
     });
   } catch (error) {
     res.status(error.status || 500).json({ ok: false, error: error.message });
+  }
+});
+
+app.delete('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const migrarA = typeof req.body?.migrarA === 'string' ? req.body.migrarA : '';
+    const eliminado = await ragCategorias.eliminarPermisosRol(req.params.rol, { migrarA });
+    res.json({ ok: true, ...eliminado });
+  } catch (error) {
+    res.status(error.status || 500).json({
+      ok: false,
+      error: error.message,
+      ...(error.usuarios ? { usuarios: error.usuarios } : {}),
+    });
   }
 });
 
@@ -6821,6 +7488,22 @@ function calcularEstadoPago(datos) {
 
 const servicioRecordatoriosStarlink = crearServicioRecordatorios({ db });
 
+function rolNormalizado(rol) {
+  return String(rol || '').trim().toLowerCase();
+}
+
+function esUsuarioEliminado(datos) {
+  return datos?.eliminado === true || rolNormalizado(datos?.estado) === 'eliminado';
+}
+
+function esUsuarioActivo(datos) {
+  return !esUsuarioEliminado(datos) && (!datos?.estado || rolNormalizado(datos.estado) === 'activo');
+}
+
+function esAdministradorPorDatos(datos) {
+  return rolNormalizado(datos?.rol) === 'administrador';
+}
+
 app.get(
   '/api/admin/usuarios',
   verifyToken,
@@ -6850,8 +7533,12 @@ app.get(
 
       snapshot.forEach(
         (doc) => {
+          const datos = doc.data();
+          // Versiones anteriores marcaban las bajas con eliminado/estado;
+          // esos registros no deben seguir apareciendo en el panel.
+          if (esUsuarioEliminado(datos)) return;
           usuarios.push({
-            ...doc.data(),
+            ...datos,
             uid:
               doc.id
           });
@@ -6957,6 +7644,121 @@ app.put(
 
         mensaje:
           'Usuario actualizado correctamente'
+      });
+
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        error:
+          error.message
+      });
+    }
+  }
+);
+
+// ============================================================
+// ELIMINAR USUARIO (BORRADO DEFINITIVO)
+// ============================================================
+
+app.delete(
+  '/api/admin/usuarios/:uid',
+  verifyToken,
+  async (req, res) => {
+    try {
+      if (
+        req.user.rol !==
+        'administrador'
+      ) {
+        return res.status(403).json({
+          ok: false,
+          error:
+            'Acceso denegado'
+        });
+      }
+
+      const {
+        uid
+      } = req.params;
+
+      if (!uid) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Uid de usuario no válido.'
+        });
+      }
+
+      if (uid === req.user.uid) {
+        return res.status(400).json({
+          ok: false,
+          error: 'No puedes eliminar tu propia cuenta desde el panel.'
+        });
+      }
+
+      const referencia = db
+        .collection('users')
+        .doc(uid);
+      const documento = await referencia.get();
+
+      if (!documento.exists) {
+        return res.status(404).json({
+          ok: false,
+          error: 'Usuario no encontrado.'
+        });
+      }
+
+      const datos = documento.data();
+
+      if (esUsuarioEliminado(datos)) {
+        return res.json({
+          ok: true,
+          yaEliminado: true,
+          mensaje: 'El usuario ya estaba dado de baja.'
+        });
+      }
+
+      // Nunca se puede dejar el sistema sin un Administrador activo,
+      // porque nadie podría volver a aprobar accesos.
+      if (esAdministradorPorDatos(datos)) {
+        // Los roles se guardan con la capitalización elegida en el panel,
+        // así que se normaliza antes de contar a los administradores activos.
+        const snapshotUsuarios = await db
+          .collection('users')
+          .get();
+        const adminsActivos = [];
+        snapshotUsuarios.forEach((doc) => {
+          const datosUsuario = doc.data();
+          if (esAdministradorPorDatos(datosUsuario) && esUsuarioActivo(datosUsuario)) {
+            adminsActivos.push(doc.id);
+          }
+        });
+
+        if (
+          adminsActivos.length <= 1 &&
+          adminsActivos.includes(uid)
+        ) {
+          return res.status(400).json({
+            ok: false,
+            error: 'No puedes eliminar al último Administrador activo.'
+          });
+        }
+      }
+
+      // Borrado físico: se elimina primero la cuenta de Authentication y
+      // después el documento de Firestore. Si Auth ya no existe (por una
+      // eliminación manual previa) se continúa para limpiar la base.
+      try {
+        await authAdmin.deleteUser(uid);
+      } catch (errorAuth) {
+        if (errorAuth?.code !== 'auth/user-not-found') throw errorAuth;
+      }
+
+      await referencia.delete();
+
+      invalidarCacheUsuario(uid);
+
+      res.json({
+        ok: true,
+        mensaje: 'Usuario eliminado de Authentication y de la base de datos.'
       });
 
     } catch (error) {

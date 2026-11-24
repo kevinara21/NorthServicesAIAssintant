@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FiCheck, FiCheckSquare, FiChevronDown, FiDownload, FiFile, FiFilter, FiLayers, FiPaperclip, FiPlus, FiRefreshCw, FiSearch, FiSquare, FiTrash2, FiUploadCloud, FiX } from 'react-icons/fi';
+import { FiCheck, FiCheckSquare, FiChevronDown, FiClock, FiDownload, FiFile, FiFilter, FiLayers, FiPaperclip, FiPlus, FiRefreshCw, FiSearch, FiSquare, FiTrash2, FiUploadCloud, FiX } from 'react-icons/fi';
 import { apiFetch } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 import OilLoader from './common/OilLoader';
@@ -95,6 +95,10 @@ export default function Archivos({ token, usuario }) {
   const inputActualizacionRef = useRef(null);
   const archivoActualizacionRef = useRef(null);
   const filtroRef = useRef(null);
+  const [versionesModal, setVersionesModal] = useState(null);
+  const [versionesArchivo, setVersionesArchivo] = useState([]);
+  const [cargandoVersionesArchivo, setCargandoVersionesArchivo] = useState(false);
+  const versionesModalRef = useRef(null);
 
   // Crear una categoría nueva desde este mismo formulario, para no tener
   // que salir a Conocimiento y permisos por rol a medio trabajo.
@@ -471,6 +475,7 @@ const respuesta = await apiFetch('/api/rag/categorias', {
           if (!respuesta.ok) throw new Error(data.error || 'No se pudo reemplazar el documento.');
           notificarExito(data.mensaje, { titulo: 'Documento actualizado' });
           await cargarArchivos();
+          if (versionesModalRef.current?.id === item.id) await refrescarVersionesArchivo(item.id);
         } catch (error) {
           notificarError(error.message, { titulo: 'No se pudo actualizar el documento' });
         } finally {
@@ -503,6 +508,74 @@ const respuesta = await apiFetch('/api/rag/categorias', {
       inputActualizacionRef.current.value = '';
       inputActualizacionRef.current.click();
     }
+  };
+
+  const formatearFechaVersion = (valor) => {
+    if (!valor) return 'Sin fecha';
+    const fecha = valor?.toDate ? valor.toDate() : new Date(valor?._seconds ? valor._seconds * 1000 : valor);
+    if (Number.isNaN(fecha.getTime())) return 'Sin fecha';
+    return fecha.toLocaleDateString('es-PE', { day: '2-digit', month: 'short', year: 'numeric' });
+  };
+
+  const abrirVersionesArchivo = async (item) => {
+    versionesModalRef.current = item;
+    setVersionesModal(item);
+    setCargandoVersionesArchivo(true);
+    try {
+      const respuesta = await apiFetch(`/api/archivos/${item.id}/versiones`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await respuesta.json();
+      if (!respuesta.ok) throw new Error(data.error || 'No se pudieron cargar las versiones.');
+      setVersionesArchivo(data.versiones || []);
+    } catch (error) {
+      notificarError(error.message, { titulo: 'No se pudieron cargar las versiones' });
+      setVersionesArchivo([]);
+    } finally {
+      setCargandoVersionesArchivo(false);
+    }
+  };
+
+  const refrescarVersionesArchivo = async (archivoId) => {
+    const respuesta = await apiFetch(`/api/archivos/${archivoId}/versiones`, { headers: { Authorization: `Bearer ${token}` } });
+    const data = await respuesta.json();
+    if (respuesta.ok) setVersionesArchivo(data.versiones || []);
+    await cargarArchivos();
+  };
+
+  const activarVersionArchivo = async (version) => {
+    if (!versionesModal) return;
+    try {
+      const respuesta = await apiFetch(`/api/archivos/${versionesModal.id}/versiones/${version.id}/activar`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await respuesta.json();
+      if (!respuesta.ok) throw new Error(data.error || 'No se pudo activar la versión.');
+      notificarExito(data.mensaje, { titulo: 'Versión activa' });
+      await refrescarVersionesArchivo(versionesModal.id);
+    } catch (error) { notificarError(error.message, { titulo: 'No se pudo activar' }); }
+  };
+
+  const eliminarVersionArchivo = (version) => {
+    if (!versionesModal) return;
+    setConfirmacion({
+      visible: true,
+      titulo: `¿Eliminar esta versión?`,
+      mensaje: 'Se eliminará el archivo y el contenido indexado de esta versión. Las demás versiones no se verán afectadas.',
+      etiqueta: 'Eliminar versión',
+      onConfirm: async () => {
+        setConfirmacion({ visible: false });
+        try {
+          const respuesta = await apiFetch(`/api/archivos/${versionesModal.id}/versiones/${version.id}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          const data = await respuesta.json();
+          if (!respuesta.ok) throw new Error(data.error || 'No se pudo eliminar la versión.');
+          notificarExito(data.mensaje, { titulo: 'Versión eliminada' });
+          await refrescarVersionesArchivo(versionesModal.id);
+        } catch (error) { notificarError(error.message, { titulo: 'No se pudo eliminar la versión' }); }
+      },
+    });
   };
 
   const descargarVarios = async (lista) => {
@@ -545,10 +618,27 @@ const respuesta = await apiFetch('/api/rag/categorias', {
             body: JSON.stringify({ ids }),
           });
           const data = await respuesta.json();
-          if (!respuesta.ok) throw new Error(data.error || 'No se pudo enviar a la papelera.');
-          setArchivos((actual) => actual.filter((archivoActual) => !ids.includes(archivoActual.id)));
-          setIdsSeleccionados((actual) => actual.filter((id) => !ids.includes(id)));
-          notificarExito(data.mensaje, { titulo: 'Enviado a la papelera' });
+          const procesados = Number(data.procesados || 0);
+          const fallidos = Array.isArray(data.fallidos) ? data.fallidos : [];
+          if (!respuesta.ok && !procesados) {
+            throw new Error(data.mensaje || data.error || 'No se pudo enviar a la papelera.');
+          }
+
+          const idsFallidos = new Set(fallidos.map((item) => item.id).filter(Boolean));
+          const idsEnviados = ids.filter((id) => !idsFallidos.has(id));
+
+          // Recargar desde el servidor evita ocultar archivos cuyo borrado
+          // lógico falló y muestra los que ya estaban en la papelera.
+          await cargarArchivos();
+          setIdsSeleccionados((actual) => actual.filter((id) => !idsEnviados.includes(id)));
+
+          if (procesados) notificarExito(data.mensaje, { titulo: 'Enviado a la papelera' });
+          if (fallidos.length) {
+            notificarError(
+              `${fallidos.length} archivo${fallidos.length === 1 ? '' : 's'} siguen en la lista. ${data.mensaje || ''}`,
+              { titulo: 'No se pudo eliminar todo' }
+            );
+          }
         } catch (error) { notificarError(error.message, { titulo: 'No se pudo eliminar' }); }
         finally { eliminarNotificacion(procesoId); }
       },
@@ -803,10 +893,66 @@ const respuesta = await apiFetch('/api/rag/categorias', {
                 <p><strong>{nombreCategoria(item)}</strong> · {item.estadoIndexacion === 'completada' ? 'Disponible para el asistente IA.' : item.estadoIndexacion === 'sin_texto' ? 'Guardado; este formato no se puede indexar automáticamente.' : 'Procesamiento pendiente o con error.'}</p>
               </div>
             </div>
-            <div className="file-card-actions"><button type="button" className="profile-primary-button" onClick={() => descargar(item)} aria-label="Descargar"><FiDownload /></button>{puedeEliminar && <><button type="button" className="library-icon-button" onClick={() => seleccionarArchivoParaActualizar(item)} disabled={cargando} aria-label="Actualizar documento" title="Actualizar documento"><FiRefreshCw /></button><button type="button" className="billing-cancel" onClick={() => enviarAPapelera([item])} aria-label="Enviar a papelera"><FiTrash2 /></button></>}</div>
+            <div className="file-card-actions"><button type="button" className="profile-primary-button" onClick={() => descargar(item)} aria-label="Descargar"><FiDownload /></button>{puedeEliminar && <><button type="button" className="library-icon-button" onClick={() => abrirVersionesArchivo(item)} disabled={cargando} aria-label="Versiones y actualizar" title="Versiones y actualizar"><FiLayers /></button><button type="button" className="billing-cancel" onClick={() => enviarAPapelera([item])} aria-label="Enviar a papelera"><FiTrash2 /></button></>}</div>
           </article>;
         })}
       </div>
+      {versionesModal && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: 16 }} onClick={() => { versionesModalRef.current = null; setVersionesModal(null); }}>
+          <div style={{ background: 'var(--color-surface)', borderRadius: 16, padding: 0, maxWidth: 820, width: '100%', maxHeight: '90vh', overflow: 'auto', boxShadow: '0 24px 70px rgba(0,0,0,0.28)', border: '1px solid var(--color-border)' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ padding: '20px 24px', borderBottom: '1px solid var(--color-border)', display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', position: 'sticky', top: 0, background: 'var(--color-surface)', zIndex: 1 }}>
+              <div>
+                <div style={{ fontSize: 20, fontWeight: 700, color: 'var(--color-text-main)' }}>{versionesModal.nombre || versionesModal.nombreArchivo}</div>
+                <p style={{ color: 'var(--color-text-muted)', fontSize: 13, margin: '4px 0 0' }}>Actualiza el documento, gestiona versiones y define cuál está activa para la IA.</p>
+              </div>
+              <button type="button" onClick={() => { versionesModalRef.current = null; setVersionesModal(null); }} style={{ border: '1px solid var(--color-border-strong)', background: 'var(--color-surface)', borderRadius: 8, padding: '7px 12px', cursor: 'pointer', fontWeight: 600 }}>Cerrar</button>
+            </div>
+
+            <div style={{ padding: 24, display: 'grid', gap: 16 }}>
+              <div style={{ border: '1px solid var(--color-border)', borderRadius: 12, padding: 16, background: 'var(--color-surface-soft, rgba(148,163,184,0.04))', display: 'flex', justifyContent: 'space-between', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, marginBottom: 4, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--color-text-main)' }}><FiUploadCloud /> Subir nueva versión</div>
+                  <div style={{ fontSize: 13, color: 'var(--color-text-muted)', lineHeight: 1.5 }}>Se reemplazará el contenido indexado por el nuevo archivo. Las versiones anteriores quedarán aisladas.</div>
+                </div>
+                <button type="button" className="profile-primary-button" onClick={() => seleccionarArchivoParaActualizar(versionesModal)} disabled={cargando}>
+                  <FiUploadCloud /> Subir nueva versión
+                </button>
+              </div>
+
+              <div style={{ border: '1px solid var(--color-border)', borderRadius: 12, padding: 16 }}>
+                <div style={{ fontWeight: 700, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--color-text-main)' }}><FiLayers /> Historial de versiones</div>
+                {cargandoVersionesArchivo ? <OilLoader label="Cargando versiones" inline /> : (
+                  <div style={{ display: 'grid', gap: 10 }}>
+                    {versionesArchivo.map((version) => {
+                      const activa = version.activo;
+                      return <div key={version.id} style={{ border: `1px solid ${activa ? 'rgba(37,99,235,0.35)' : 'var(--color-border)'}`, borderRadius: 10, padding: 12, background: activa ? 'rgba(37,99,235,0.04)' : 'transparent' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+                          <div>
+                            <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--color-text-main)' }}>
+                              {version.nombreArchivo || 'Archivo'}
+                              {activa && <span style={{ fontSize: 11, background: 'rgba(37,99,235,0.12)', color: 'var(--color-primary)', padding: '2px 8px', borderRadius: 999 }}>Activa</span>}
+                            </div>
+                            <div style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 4, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                              <span><FiClock style={{ verticalAlign: 'middle' }} /> {formatearFechaVersion(version.fechaCreacion)}</span>
+                              <span>{formatearTamano(version.tamano || 0)}</span>
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            {!activa && <button type="button" className="resource-icon-button" onClick={() => activarVersionArchivo(version)} title="Activar esta versión">Activar</button>}
+                            {!activa && <button type="button" className="resource-icon-button danger" onClick={() => eliminarVersionArchivo(version)} title="Eliminar versión"><FiTrash2 /></button>}
+                          </div>
+                        </div>
+                      </div>;
+                    })}
+                    {!versionesArchivo.length && <p style={{ color: 'var(--color-text-muted)', margin: 0 }}>No hay versiones registradas.</p>}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmacion.visible && (
       <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: 16 }} onClick={() => setConfirmacion({ visible: false })}>
         <div style={{ background: 'var(--color-surface)', borderRadius: 12, padding: '24px', maxWidth: 420, width: '100%', boxShadow: '0 20px 60px rgba(0,0,0,0.3)', border: '1px solid var(--color-border)' }} onClick={(e) => e.stopPropagation()}>

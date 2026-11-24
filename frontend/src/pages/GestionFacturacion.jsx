@@ -115,18 +115,16 @@ export default function GestionFacturacion({ token }) {
     setModalAbierto(true);
   };
 
-  const sincronizarConMongoDB = async () => {
+  const sincronizarConMongoDBSilencioso = async () => {
     try {
-      const respuesta = await apiFetch('/api/admin/starlink/sync-mongodb', { 
+      const respuesta = await apiFetch('/api/admin/starlink/sync-mongodb', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` } 
+        headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo sincronizar con MongoDB.');
-      
-      notificarExito(data.mensaje);
+      const data = await respuesta.json().catch(() => ({}));
+      if (!respuesta.ok) throw new Error(data.error || 'No se pudo sincronizar con la IA.');
     } catch (error) {
-      notificarError(error.message, { titulo: 'Error al sincronizar' });
+      console.warn('No se pudo sincronizar Starlink con la IA:', error);
     }
   };
 
@@ -186,6 +184,7 @@ export default function GestionFacturacion({ token }) {
       setModalAbierto(false);
       cancelarEdicion();
       await cargarPozos();
+      await sincronizarConMongoDBSilencioso();
     } catch (error) {
       notificarError(error.message, { titulo: 'No se pudo guardar el registro' });
     } finally { setGuardando(false); }
@@ -200,17 +199,11 @@ export default function GestionFacturacion({ token }) {
         <h1>Pagos de Starlink</h1>
         <p>Consulta y actualiza el estado de pago, manteniendo la información actualizada y disponible para el asistente.</p>
         <div className="billing-heading__acciones">
-          <button 
-            className="profile-primary-button" 
+          <button
+            className="profile-primary-button"
             onClick={abrirModalNuevo}
           >
             <FiPlus /> Agregar Starlink
-          </button>
-          <button 
-            className="profile-secondary-button" 
-            onClick={sincronizarConMongoDB}
-          >
-            <FiRefreshCw /> Actualizar a la IA
           </button>
         </div>
       </div>
@@ -567,11 +560,11 @@ export default function GestionFacturacion({ token }) {
                   <span className="starlink-detail-value">{pozoSeleccionado.comentario || 'Sin comentarios'}</span>
                 </div>
               </div>
-              
+
               <div className="starlink-details-actions">
-                <button 
-                  className="starlink-submit-button" 
-                  type="button" 
+                <button
+                  className="starlink-submit-button"
+                  type="button"
                   onClick={() => {
                     setModalDetallesAbierto(false);
                     editarPozo(pozoSeleccionado);
@@ -584,6 +577,7 @@ export default function GestionFacturacion({ token }) {
           </div>
         </div>
       )}
+
     </section>
   );
 }

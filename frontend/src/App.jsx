@@ -3,7 +3,7 @@ import { NotificationProvider, useNotification } from './context/NotificationCon
 import OilLoader from './components/common/OilLoader';
 import ModalInactividad from './components/common/ModalInactividad';
 import useSesionSegura from './hooks/useSesionSegura';
-import { apiFetch } from './services/api';
+import { apiFetch, API_URL } from './services/api';
 
 const Login = lazy(() => import('./pages/Login'));
 const Dashboard = lazy(() => import('./components/Dashboard'));
@@ -18,16 +18,34 @@ function AppContent() {
   const [cargando, setCargando] = useState(true);
   const [enLinea, setEnLinea] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
   const [inicioSesion, setInicioSesion] = useState(null);
+  const [notificacionesVivas, setNotificacionesVivas] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem('north_ai_notifications') || '[]'); } catch { return []; }
+  });
   const bloquearRestaurar = useRef(false);
   const recargaRegistrada = useRef(false);
   const logoutNotificado = useRef(false);
-  const { notificarAdvertencia } = useNotification();
+  const { notificarAdvertencia, notificarInfo } = useNotification();
 
   const handleLogout = useCallback(() => {
     setUsuario(null);
     setToken(null);
     setInicioSesion(null);
+    setNotificacionesVivas([]);
+    sessionStorage.removeItem('north_ai_notifications');
     localStorage.removeItem('sesion_north_ai');
+  }, []);
+
+  const marcarNotificacionesLeidas = useCallback(() => {
+    setNotificacionesVivas((prev) => {
+      const siguientes = prev.map((n) => ({ ...n, leida: true }));
+      try { sessionStorage.setItem('north_ai_notifications', JSON.stringify(siguientes)); } catch { /* noop */ }
+      return siguientes;
+    });
+  }, []);
+
+  const limpiarNotificacionesVivas = useCallback(() => {
+    setNotificacionesVivas([]);
+    sessionStorage.removeItem('north_ai_notifications');
   }, []);
 
   const cerrarPorRecargasSospechosas = useCallback(() => {
@@ -119,6 +137,8 @@ function AppContent() {
     setUsuario(usuarioData);
     setToken(tokenData);
     setInicioSesion(inicio);
+    setNotificacionesVivas([]);
+    sessionStorage.removeItem('north_ai_notifications');
     localStorage.setItem('sesion_north_ai', JSON.stringify({ usuarioData, tokenData, inicioSesion: inicio }));
   }, [handleLogout, notificarAdvertencia]);
 
@@ -183,6 +203,44 @@ function AppContent() {
     onExpirar: handleLogout,
   });
 
+  useEffect(() => {
+    if (!token || !usuario?.uid) return undefined;
+    const url = `${API_URL}/api/eventos?token=${encodeURIComponent(token)}`;
+    const source = new EventSource(url);
+
+    source.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (!data || data.tipo === 'conectado') return;
+        if (data.actorUid && data.actorUid === usuario.uid) return;
+        if (data.mensaje) {
+          notificarInfo(data.mensaje, {
+            titulo: 'Actualización en vivo',
+            duracion: 9000,
+          });
+          const entrada = {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            mensaje: data.mensaje,
+            tipo: data.tipo || 'actualizacion',
+            fecha: data.fecha || new Date().toISOString(),
+            leida: false,
+          };
+          setNotificacionesVivas((prev) => {
+            const siguientes = [entrada, ...prev].slice(0, 30);
+            try { sessionStorage.setItem('north_ai_notifications', JSON.stringify(siguientes)); } catch { /* noop */ }
+            return siguientes;
+          });
+        }
+      } catch {
+        // Ignorar eventos malformados
+      }
+    };
+
+    return () => {
+      source.close();
+    };
+  }, [token, usuario?.uid, notificarInfo]);
+
   if (cargando) {
     return <OilLoader label="Cargando sistema" />;
   }
@@ -206,6 +264,9 @@ function AppContent() {
             onLogout={handleLogout}
             tiempoSesionTexto={tiempoSesionTexto}
             onUsuarioActualizado={(usuarioData) => handleLoginSuccess(usuarioData, token)}
+            notificacionesVivas={notificacionesVivas}
+            onMarcarNotificacionesLeidas={marcarNotificacionesLeidas}
+            onLimpiarNotificacionesVivas={limpiarNotificacionesVivas}
           />
         </Suspense>
       )}

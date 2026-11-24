@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import {
+  FiBell,
   FiBookOpen,
   FiFolder,
   FiChevronRight,
@@ -16,6 +17,7 @@ import {
   FiMonitor,
   FiTrash2,
   FiShield,
+  FiInfo,
 } from 'react-icons/fi';
 import { FaRobot } from 'react-icons/fa';
 import { apiFetch } from '../services/api';
@@ -33,13 +35,14 @@ const Recursos = lazy(() => import('./Recursos'));
 const Archivos = lazy(() => import('./Archivos'));
 const MonitoreoPozos = lazy(() => import('./MonitoreoPozos'));
 const Papelera = lazy(() => import('../pages/Papelera'));
+const InformacionSistema = lazy(() => import('../pages/InformacionSistema'));
 
 const cargandoVista = <div className="dashboard-view-loading">Cargando…</div>;
 
 const normalizarRol = (rol = '') =>
   rol.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-export default function Dashboard({ usuario, token, onLogout, tiempoSesionTexto, onUsuarioActualizado }) {
+export default function Dashboard({ usuario, token, onLogout, tiempoSesionTexto, onUsuarioActualizado, notificacionesVivas = [], onMarcarNotificacionesLeidas, onLimpiarNotificacionesVivas }) {
 const [vistaActiva, setVistaActiva] = useState('inicio');
   // Permisos que resuelve el backend para este usuario. Starlink es un
   // módulo independiente (no una categoría de documentos) y se habilita
@@ -51,8 +54,10 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const [asistenteAbierto, setAsistenteAbierto] = useState(false);
   const [asistenteCargado, setAsistenteCargado] = useState(false);
   const [monitoreoAbierto, setMonitoreoAbierto] = useState(false);
+  const [notificacionesAbiertas, setNotificacionesAbiertas] = useState(false);
   const panelAsistenteRef = useRef(null);
   const botonAsistenteRef = useRef(null);
+  const panelNotificacionesRef = useRef(null);
   const navRef = useRef(null);
   const ocultarNavTimerRef = useRef(null);
 
@@ -65,6 +70,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   };
   const esAdministrador = normalizarRol(usuario?.rol) === 'administrador';
   const nombreCompleto = [usuario?.nombre, usuario?.apellido].filter(Boolean).join(' ') || 'Usuario';
+  const notificacionesSinLeer = notificacionesVivas.filter((n) => !n.leida).length;
 
   useEffect(() => {
     if (!token) return undefined;
@@ -90,7 +96,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   // que ya no puede usar, se vuelve al inicio.
   useEffect(() => {
     const sinAccesoRecursos = vistaActiva === 'recursos' && !puedeUsarRecursos && !esAdministrador;
-    const sinAccesoPublicar = vistaActiva === 'publicar-recursos' && !puedeUsarRecursos && !esAdministrador;
+    const sinAccesoPublicar = vistaActiva === 'publicar-recursos' && !esAdministrador;
     const sinAccesoStarlink = vistaActiva === 'facturacion' && !puedeUsarStarlink && !esAdministrador;
     const sinAccesoArchivos = (vistaActiva === 'archivos' || vistaActiva === 'papelera')
       && !puedeUsarArchivos
@@ -115,6 +121,15 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
     return () => document.removeEventListener('mousedown', manejarClickFuera);
   }, [asistenteAbierto]);
 
+  useEffect(() => {
+    if (!notificacionesAbiertas) return undefined;
+    const manejarClickFuera = (evento) => {
+      if (!panelNotificacionesRef.current?.contains(evento.target)) setNotificacionesAbiertas(false);
+    };
+    document.addEventListener('mousedown', manejarClickFuera);
+    return () => document.removeEventListener('mousedown', manejarClickFuera);
+  }, [notificacionesAbiertas]);
+
   const opcionesPrincipales = [
     { id: 'inicio', label: 'Inicio', icon: FiHome, desc: 'Resumen y accesos rápidos.' },
     ...(esAdministrador || puedeUsarRecursos
@@ -127,6 +142,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
       ]
       : []),
     { id: 'perfil', label: 'Perfil', icon: FiUser, desc: 'Tus datos, contraseña y sesión.' },
+    { id: 'informacion-sistema', label: 'Información', icon: FiInfo, desc: 'Propósito del sistema y créditos.' },
   ];
 
   // Starlink se mantiene como módulo independiente y solo aparece si el
@@ -149,9 +165,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   // Administrador se los habilita en "Conocimiento y roles". Se muestran en
   // la sección "Administración" de la barra lateral, no en el menú general.
   const opcionesAdminRol = [
-    ...(puedeUsarRecursos
-      ? [{ id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales al repositorio.' }]
-      : []),
+
     ...(puedeUsarStarlink
       ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales Starlink.' }]
       : []),
@@ -165,15 +179,15 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const renderVista = () => {
     switch (vistaActiva) {
       case 'recursos': return (esAdministrador || puedeUsarRecursos)
-        ? <Recursos token={token} esAdministrador={esAdministrador} puedeAdministrar={esAdministrador || puedeUsarRecursos} />
+        ? <Recursos token={token} uid={usuario?.uid} esAdministrador={esAdministrador} />
         : <section><h1>Recursos</h1><p>Tu rol no tiene acceso al módulo de Software y Manuales. Comunícate con el administrador si necesitas habilitarlo.</p></section>;
       case 'archivos': return (esAdministrador || puedeUsarArchivos)
         ? <Archivos token={token} usuario={usuario} />
         : <section><h1>Archivos</h1><p>Tu rol no tiene categorías de documentos asignadas. Comunícate con el administrador si necesitas acceso.</p></section>;
-      case 'publicar-recursos': return (esAdministrador || puedeUsarRecursos)
+      case 'publicar-recursos': return esAdministrador
         ? <SubirRecursos token={token} />
-        : <section><h1>Publicar recursos</h1><p>Tu rol no tiene acceso al módulo de Software y Manuales. Comunícate con el administrador si necesitas habilitarlo.</p></section>;
-      case 'usuarios': return <GestionUsuarios token={token} />;
+        : <section><h1>Publicar recursos</h1><p>Solo los administradores pueden publicar nuevos recursos de software y manuales.</p></section>;
+      case 'usuarios': return <GestionUsuarios token={token} uid={usuario?.uid} />;
       case 'conocimiento': return <GestionConocimiento token={token} />;
       case 'facturacion': return (esAdministrador || puedeUsarStarlink)
         ? <GestionFacturacion token={token} />
@@ -182,6 +196,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
         ? <Papelera token={token} usuario={usuario} />
         : <section><h1>Papelera</h1><p>Tu rol no tiene categorías de documentos asignadas. Comunícate con el administrador si necesitas acceso.</p></section>;
       case 'perfil': return <Perfil usuario={usuario} token={token} onUsuarioActualizado={onUsuarioActualizado} />;
+      case 'informacion-sistema': return <InformacionSistema />;
       default:
         return (
           <section className="dashboard-home-layout">
@@ -327,6 +342,42 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
           </div>
           <div className="dashboard-topbar-user">
             <ThemeToggle className="theme-toggle--topbar" />
+            <div className="dashboard-notificaciones" ref={panelNotificacionesRef}>
+              <button
+                type="button"
+                className="dashboard-notificaciones__btn"
+                aria-label="Notificaciones"
+                aria-expanded={notificacionesAbiertas}
+                onClick={() => {
+                  const abrir = !notificacionesAbiertas;
+                  setNotificacionesAbiertas(abrir);
+                  if (abrir) onMarcarNotificacionesLeidas?.();
+                }}
+              >
+                <FiBell aria-hidden="true" />
+                {notificacionesSinLeer > 0 && <span className="dashboard-notificaciones__badge">{notificacionesSinLeer > 9 ? '9+' : notificacionesSinLeer}</span>}
+              </button>
+              {notificacionesAbiertas && (
+                <div className="dashboard-notificaciones__panel" role="dialog" aria-label="Notificaciones en vivo">
+                  <div className="dashboard-notificaciones__header">
+                    <strong>Notificaciones</strong>
+                    {notificacionesVivas.length > 0 && (
+                      <button type="button" className="dashboard-notificaciones__clear" onClick={() => onLimpiarNotificacionesVivas?.()}>Limpiar</button>
+                    )}
+                  </div>
+                  <div className="dashboard-notificaciones__list">
+                    {notificacionesVivas.length === 0 ? (
+                      <p className="dashboard-notificaciones__empty">No hay notificaciones recientes.</p>
+                    ) : notificacionesVivas.map((n) => (
+                      <div key={n.id} className={`dashboard-notificaciones__item${n.leida ? '' : ' unread'}`}>
+                        <p>{n.mensaje}</p>
+                        <small>{new Date(n.fecha).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}</small>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
             <span>{usuario?.email || 'Sesión activa'}</span>
             <span className="dashboard-avatar">{(usuario?.nombre || 'U').charAt(0).toUpperCase()}</span>
           </div>
