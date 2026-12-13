@@ -831,7 +831,7 @@ const respuesta = await apiFetch('/api/rag/categorias', {
               aria-haspopup="true"
             >
               <FiFilter aria-hidden="true" />
-              {filtroCategorias.length === 0 ? 'Todas las categorías' : `Categorías (${filtroCategorias.length})`}
+              {filtroCategorias.length > 0 ? `Categorías (${filtroCategorias.length})` : 'Categorías'}
               <FiChevronDown aria-hidden="true" />
             </button>
             {filtroAbierto && (
@@ -893,7 +893,7 @@ const respuesta = await apiFetch('/api/rag/categorias', {
                 <p><strong>{nombreCategoria(item)}</strong> · {item.estadoIndexacion === 'completada' ? 'Disponible para el asistente IA.' : item.estadoIndexacion === 'sin_texto' ? 'Guardado; este formato no se puede indexar automáticamente.' : 'Procesamiento pendiente o con error.'}</p>
               </div>
             </div>
-            <div className="file-card-actions"><button type="button" className="profile-primary-button" onClick={() => descargar(item)} aria-label="Descargar"><FiDownload /></button>{puedeEliminar && <><button type="button" className="library-icon-button" onClick={() => abrirVersionesArchivo(item)} disabled={cargando} aria-label="Versiones y actualizar" title="Versiones y actualizar"><FiLayers /></button><button type="button" className="billing-cancel" onClick={() => enviarAPapelera([item])} aria-label="Enviar a papelera"><FiTrash2 /></button></>}</div>
+            <div className="file-card-actions"><button type="button" className="library-icon-button primary" onClick={() => descargar(item)} aria-label="Descargar" title="Descargar"><FiDownload /></button>{puedeEliminar && <><button type="button" className="library-icon-button" onClick={() => abrirVersionesArchivo(item)} disabled={cargando} aria-label="Versiones y actualizar" title="Versiones y actualizar"><FiLayers /></button><button type="button" className="library-icon-button danger" onClick={() => enviarAPapelera([item])} aria-label="Enviar a papelera" title="Enviar a papelera"><FiTrash2 /></button></>}</div>
           </article>;
         })}
       </div>

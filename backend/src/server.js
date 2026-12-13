@@ -1,5 +1,5 @@
 require('dotenv').config({ quiet: true });
-
+  
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
@@ -1569,6 +1569,35 @@ const PALABRAS_CLAVE_REPORTES = [
   'producción diaria', 'produccion diaria'
 ];
 
+// Interruptor global de Google Drive. El Administrador lo cambia desde
+// "Conocimiento y roles"; queda guardado en MongoDB y aplica a todos los
+// usuarios. Si no existe el documento, Drive se considera habilitado (el
+// comportamiento anterior). Se cachea unos segundos para no consultar Mongo
+// en cada mensaje del chat.
+const CONFIG_SISTEMA = 'configuracion_sistema';
+const CONFIG_DRIVE_ID = 'google_drive';
+let cacheDriveHabilitado = { valor: true, expira: 0 };
+
+async function driveEstaHabilitado() {
+  if (cacheDriveHabilitado.expira > Date.now()) return cacheDriveHabilitado.valor;
+  try {
+    const config = await getDB().collection(CONFIG_SISTEMA).findOne({ _id: CONFIG_DRIVE_ID });
+    cacheDriveHabilitado = { valor: config?.habilitado !== false, expira: Date.now() + 15000 };
+  } catch (error) {
+    console.warn(`[DRIVE] No se pudo leer el interruptor global; se mantiene el último valor: ${error.message}`);
+  }
+  return cacheDriveHabilitado.valor;
+}
+
+async function guardarDriveHabilitado(habilitado, usuario) {
+  await getDB().collection(CONFIG_SISTEMA).updateOne(
+    { _id: CONFIG_DRIVE_ID },
+    { $set: { habilitado, actualizadoEn: new Date(), actualizadoPor: usuario || null } },
+    { upsert: true }
+  );
+  cacheDriveHabilitado = { valor: habilitado, expira: Date.now() + 15000 };
+}
+
 function esPreguntaReportesOperaciones(pregunta) {
   const texto = (pregunta || '').toLowerCase();
   // Hook Load Torque se consulta como dato técnico en los documentos
@@ -2291,7 +2320,7 @@ app.put('/api/password/cambiar', verifyToken, async (req, res) => {
 app.post(
   '/api/admin/upload-recurso-unificado',
   verifyToken,
-  requireAdmin,
+  requireModuloRag('software_y_manuales'),
   uploadUnificado,
   async (req, res) => {
     try {
@@ -2885,7 +2914,7 @@ app.get('/api/recursos/:id/versiones', verifyToken, async (req, res) => {
   }
 });
 
-app.post('/api/recursos/:id/versiones', verifyToken, requireAdmin, uploadUnificado, async (req, res) => {
+app.post('/api/recursos/:id/versiones', verifyToken, requireModuloRag('software_y_manuales'), uploadUnificado, async (req, res) => {
   try {
     const referencia = db.collection('recursos').doc(req.params.id);
     const doc = await referencia.get();
@@ -3482,14 +3511,6 @@ app.delete('/api/admin/manuales/:id', verifyToken, requireAdmin, async (req, res
 
 // Eventos en vivo para usuarios activos (SSE).
 const clientesEventos = new Set();
-
-function formatearNombreRol(rol = '') {
-  return String(rol)
-    .split(/[_\s-]+/)
-    .filter(Boolean)
-    .map((palabra) => (palabra.length <= 4 && palabra === palabra.toLowerCase() ? palabra.toUpperCase() : palabra.charAt(0).toUpperCase() + palabra.slice(1).toLowerCase()))
-    .join(' ');
-}
 
 function emitirEventoSistema(evento) {
   const payload = `data: ${JSON.stringify({ ...evento, fecha: new Date().toISOString() })}\n\n`;
@@ -5362,6 +5383,91 @@ app.post(
       }
 
       // ========================================================
+      // 0B. CONTEOS Y LISTADOS EXACTOS DEL INVENTARIO DE MOTORES
+      // ========================================================
+      // "¿Cuántos motores tenemos?" se responde con los registros
+      // sincronizados, igual que las baterías en MWD: sin embeddings, sin
+      // documentos ni Gemini, así que la cifra es exacta y llega al instante.
+      const consultaMotores = await inventorySync.clasificarConsultaMotores(preguntaLimpia)
+        .catch((error) => {
+          console.warn(`[CHAT] No se pudo clasificar la consulta de Motores: ${error.message}`);
+          return null;
+        });
+      if (consultaMotores) {
+        const registrosMotores = await inventorySync.buscarEquiposMotores(consultaMotores);
+        const PLURALES_MOTOR = {
+          MOTOR: 'motores',
+          STATOR: 'stators',
+          ROTOR: 'rotores',
+          STB: 'estabilizadores (STB)',
+          JAR: 'jars (martillos)',
+          REPUESTO: 'repuestos',
+        };
+        const etiquetaTipos = consultaMotores.inventarioCompleto
+          ? 'registros'
+          : consultaMotores.tipos
+            .map((tipo) => PLURALES_MOTOR[tipo.toUpperCase()] || `registros de ${tipo}`)
+            .join(' y ');
+        const nombreSeccion = { '12,25': '12 1/4"', '8,5': '8 1/2"' };
+        const filtros = [
+          consultaMotores.estado ? consultaMotores.estado.toLowerCase().replace(/o$/, 'os') : '',
+          consultaMotores.seccion ? `de ${nombreSeccion[consultaMotores.seccion]}` : '',
+        ].filter(Boolean).join(' ');
+        const contarPor = (campo, etiquetas = {}) => {
+          const conteo = new Map();
+          for (const registro of registrosMotores) {
+            const valor = registro.metadata_original?.[campo] || 'sin dato';
+            conteo.set(valor, (conteo.get(valor) || 0) + 1);
+          }
+          return [...conteo.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .map(([valor, cantidad]) => `${etiquetas[valor] || valor}: ${cantidad}`)
+            .join('; ');
+        };
+
+        let textoMotores;
+        if (!registrosMotores.length) {
+          textoMotores = `No hay ${etiquetaTipos}${filtros ? ` ${filtros}` : ''} en el inventario de Motores.`;
+        } else if (consultaMotores.inventarioCompleto) {
+          textoMotores = `El inventario de Motores tiene ${registrosMotores.length} registros${filtros ? ` ${filtros}` : ''}. `
+            + `Por tipo de equipo: ${contarPor('nombre')}.`;
+        } else {
+          const resumen = [
+            consultaMotores.estado ? '' : `Por estado: ${contarPor('estado')}.`,
+            consultaMotores.seccion ? '' : `Por sección: ${contarPor('seccion', nombreSeccion)}.`,
+          ].filter(Boolean).join(' ');
+          const LIMITE_LISTADO = 40;
+          const lineas = registrosMotores.slice(0, LIMITE_LISTADO).map((registro) => {
+            const metadata = registro.metadata_original || {};
+            const detalles = [
+              metadata.serial_number ? `serie ${metadata.serial_number}` : '',
+              metadata.ubicacion || '',
+              metadata.estado || '',
+            ].filter(Boolean).join(' · ');
+            return `- Código ${metadata.codigo_visible || registro.codigo}: ${metadata.descripcion || metadata.nombre}${detalles ? ` (${detalles})` : ''}`;
+          });
+          const resto = registrosMotores.length - lineas.length;
+          textoMotores = `Hay ${registrosMotores.length} ${etiquetaTipos}${filtros ? ` ${filtros}` : ''} en el inventario de Motores.`
+            + `${resumen ? ` ${resumen}` : ''}\n${lineas.join('\n')}`
+            + `${resto > 0 ? `\n… y ${resto} registros más.` : ''}`;
+        }
+
+        enviarEvento({ tipo: 'texto', texto: textoMotores });
+        enviarEvento({
+          tipo: 'fuentes',
+          fuentes: registrosMotores.slice(0, 40).map((registro) => ({
+            documento: 'Inventario de Motores',
+            seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+            relevancia: 1,
+            descargas: [],
+          })),
+        });
+        enviarEvento({ tipo: 'fin' });
+        log.debug(`Consulta exacta de inventario de Motores resuelta con ${registrosMotores.length} registros.`);
+        return res.end();
+      }
+
+      // ========================================================
       // 1. EMBEDDING
       // ========================================================
 
@@ -5565,7 +5671,11 @@ app.post(
 // y los folletos no aportan nada. Antes se buscaban igual: costaban segundos y
 // además contaminaban la respuesta, porque el modelo terminaba contestando
 // sobre el catálogo de productos en lugar de sobre los torque logs.
-const esPreguntaDeReportes = esPreguntaReportesOperaciones(preguntaLimpia);
+const pareceReportes = esPreguntaReportesOperaciones(preguntaLimpia);
+const esPreguntaDeReportes = pareceReportes && await driveEstaHabilitado();
+if (pareceReportes && !esPreguntaDeReportes) {
+  log.debug('Google Drive está deshabilitado globalmente; la consulta de reportes sigue con el RAG.');
+}
 
 const resultadosPorFuente = esPreguntaDeReportes
         ? []
@@ -7089,7 +7199,7 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
       });
       emitirEventoSistema({
         tipo: 'rol_actualizado',
-        mensaje: `Se actualizaron los permisos del rol "${formatearNombreRol(rol)}". Actualiza la página para ver los cambios.`,
+        mensaje: `Se actualizaron los permisos del rol "${rol}". Actualiza la página para ver los cambios.`,
         entidad: 'rol',
         entidadId: rol,
         actorUid: req.user.uid,
@@ -7111,7 +7221,7 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
     });
     emitirEventoSistema({
       tipo: 'rol_actualizado',
-      mensaje: `Se actualizaron los permisos del rol "${formatearNombreRol(rol)}". Actualiza la página para ver los cambios.`,
+      mensaje: `Se actualizaron los permisos del rol "${rol}". Actualiza la página para ver los cambios.`,
       entidad: 'rol',
       entidadId: rol,
       actorUid: req.user.uid,
@@ -7218,7 +7328,7 @@ async function sincronizarStarlinkConMongoDB(datosPozo, operacion = 'crear') {
       serieAntena: datosPozo.serieAntena || datosPozo.codigo4Pba || '',
       fechaInicioPeriodo: datosPozo.fechaInicioPeriodo,
       diaInicioPeriodo: datosPozo.diaInicioPeriodo || datosPozo.periodoInicio,
-      diaPago: datosPozo.diaPago || datosPazo.fechaPago,
+      diaPago: datosPozo.diaPago || datosPozo.fechaPago,
       estadoPago: datosPozo.estadoPago,
       monto: datosPozo.monto || 0,
       fechaUltimoPago: datosPozo.fechaUltimoPago || null,
@@ -7912,6 +8022,31 @@ app.delete('/api/papelera/:id/definitivo', verifyToken, async (req, res) => {
 // de vectores y la consulta el chat para cualquier rol. Estos dos endpoints
 // existen para que el Administrador pueda reindexarla cuando la web cambie.
 // ============================================================
+
+// Interruptor global de Google Drive. Cualquier usuario puede leerlo (el
+// panel principal oculta el acceso a Drive si está apagado); solo el
+// Administrador puede cambiarlo.
+app.get('/api/config/drive', verifyToken, async (req, res) => {
+  try {
+    res.json({ ok: true, habilitado: await driveEstaHabilitado() });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.put('/api/admin/drive', verifyToken, requireAdmin, async (req, res) => {
+  const { habilitado } = req.body || {};
+  if (typeof habilitado !== 'boolean') {
+    return res.status(400).json({ ok: false, error: 'El campo habilitado debe ser true o false.' });
+  }
+  try {
+    await guardarDriveHabilitado(habilitado, req.user?.uid);
+    console.log(`[DRIVE] Google Drive ${habilitado ? 'habilitado' : 'deshabilitado'} globalmente.`);
+    res.json({ ok: true, habilitado });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
 
 app.get('/api/admin/sync/inventarios/estado', verifyToken, requireAdmin, async (req, res) => {
   try {

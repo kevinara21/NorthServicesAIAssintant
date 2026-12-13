@@ -48,6 +48,9 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   // módulo independiente (no una categoría de documentos) y se habilita
   // por rol desde el panel de administración.
   const [puedeUsarStarlink, setPuedeUsarStarlink] = useState(false);
+  // Interruptor global de Google Drive: si el Administrador lo apaga, el
+  // acceso a la carpeta compartida se oculta para todos.
+  const [driveHabilitado, setDriveHabilitado] = useState(true);
   const [puedeUsarRecursos, setPuedeUsarRecursos] = useState(false);
   const [puedeUsarArchivos, setPuedeUsarArchivos] = useState(false);
   const [menuAbierto, setMenuAbierto] = useState(false);
@@ -91,6 +94,16 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
       });
     return () => { vigente = false; };
   }, [token, esAdministrador]);
+
+  useEffect(() => {
+    if (!token) return undefined;
+    let vigente = true;
+    apiFetch('/api/config/drive', { headers: { Authorization: `Bearer ${token}` } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => { if (vigente && data?.ok) setDriveHabilitado(data.habilitado !== false); })
+      .catch(() => {});
+    return () => { vigente = false; };
+  }, [token, vistaActiva]);
 
   // Si el Administrador retira el acceso mientras el usuario está en una vista
   // que ya no puede usar, se vuelve al inicio.
@@ -142,7 +155,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
       ]
       : []),
     { id: 'perfil', label: 'Perfil', icon: FiUser, desc: 'Tus datos, contraseña y sesión.' },
-    { id: 'informacion-sistema', label: 'Información', icon: FiInfo, desc: 'Propósito del sistema y créditos.' },
+    { id: 'informacion-sistema', label: 'Acerca de', icon: FiInfo, desc: 'Propósito, tecnologías y créditos.' },
   ];
 
   // Starlink se mantiene como módulo independiente y solo aparece si el
@@ -245,13 +258,15 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                 </a>
               </div>
               <div className="company-inventory-links">
-                <a href="https://drive.google.com/drive/folders/1Bdm_qnQ_ccSnL2MRTFfJHoPnwHju5DYd?usp=sharing" target="_blank" rel="noreferrer">
-                  <span>
-                    <strong>Drive compartido</strong>
-                    <small>Acceso a la carpeta compartida de recursos de la empresa</small>
-                  </span>
-                  <FiExternalLink aria-hidden="true" />
-                </a>
+                {driveHabilitado && (
+                  <a href="https://drive.google.com/drive/folders/1Bdm_qnQ_ccSnL2MRTFfJHoPnwHju5DYd?usp=sharing" target="_blank" rel="noreferrer">
+                    <span>
+                      <strong>Drive compartido</strong>
+                      <small>Acceso a la carpeta compartida de recursos de la empresa</small>
+                    </span>
+                    <FiExternalLink aria-hidden="true" />
+                  </a>
+                )}
                 <a href="https://northservices.com.pe/inventorymwd/" target="_blank" rel="noreferrer">
                   <span>
                     <strong>Inventario MWD / LWD</strong>

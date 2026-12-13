@@ -28,8 +28,8 @@ async function leerRespuestaInventario(respuesta) {
 // Las categorías se crean al subir un archivo desde Archivos, y desde aquí se
 // les puede corregir el nombre, la descripción y la colección.
 //
-// Google Drive no aparece aquí: es conocimiento general compartido para
-// todos los usuarios y no se restringe por rol.
+// Google Drive no se asigna por rol: tiene un interruptor global que aplica a
+// todos los usuarios a la vez.
 // ============================================================
 
 export default function GestionConocimiento({ token }) {
@@ -57,6 +57,9 @@ export default function GestionConocimiento({ token }) {
   const [errorInventarios, setErrorInventarios] = useState('');
   const [iniciandoInventario, setIniciandoInventario] = useState(null);
   const solicitudSyncEnCurso = useRef(false);
+  // Interruptor global de Google Drive (aplica a todos los usuarios).
+  const [driveHabilitado, setDriveHabilitado] = useState(null);
+  const [guardandoDrive, setGuardandoDrive] = useState(false);
   const { notificarExito, notificarError } = useNotification();
 
   const cabeceras = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
@@ -189,6 +192,37 @@ export default function GestionConocimiento({ token }) {
   useEffect(() => {
     consultarEstadoInventarios();
   }, [consultarEstadoInventarios]);
+
+  useEffect(() => {
+    if (!token) return;
+    apiFetch('/api/config/drive', { headers: { Authorization: `Bearer ${token}` } })
+      .then((respuesta) => (respuesta.ok ? respuesta.json() : null))
+      .then((datos) => { if (datos) setDriveHabilitado(datos.habilitado !== false); })
+      .catch(() => {});
+  }, [token]);
+
+  const alternarDrive = async () => {
+    if (guardandoDrive || driveHabilitado === null) return;
+    const nuevoValor = !driveHabilitado;
+    setGuardandoDrive(true);
+    try {
+      const respuesta = await apiFetch('/api/admin/drive', {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ habilitado: nuevoValor }),
+      });
+      const datos = await respuesta.json();
+      if (!respuesta.ok) throw new Error(datos.error || 'No se pudo cambiar Google Drive.');
+      setDriveHabilitado(datos.habilitado);
+      notificarExito(datos.habilitado
+        ? 'Google Drive habilitado para todos los usuarios.'
+        : 'Google Drive deshabilitado para todos los usuarios.');
+    } catch (error) {
+      notificarError(error.message);
+    } finally {
+      setGuardandoDrive(false);
+    }
+  };
 
   useEffect(() => {
     const enCurso = Object.values(estadosInventarios)
@@ -502,8 +536,33 @@ const alternarActiva = async (categoria) => {
       <p className="panel-conocimiento__intro">
         Decide qué fuentes de conocimiento puede consultar cada rol.
         El Administrador tiene acceso total a todas las categorías.
-        El conocimiento compartido de Google Drive está disponible para todos los usuarios y no se restringe por rol.
+        Google Drive no se restringe por rol: se habilita o deshabilita para todos los usuarios a la vez.
       </p>
+
+      <section className="web-pagina">
+        <div className="web-pagina__texto">
+          <strong className="web-pagina__titulo">Google Drive (reportes de operaciones)</strong>
+          <small className="web-pagina__detalle">
+            {driveHabilitado === false
+              ? 'Deshabilitado: el asistente no consulta Drive y el acceso a la carpeta compartida se oculta para todos.'
+              : 'Habilitado: el asistente consulta los reportes de Drive cuando la pregunta trata de reportes, para todos los usuarios.'}
+          </small>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={driveHabilitado === true}
+          aria-label={`Google Drive: ${driveHabilitado ? 'habilitado' : 'deshabilitado'}`}
+          onClick={alternarDrive}
+          disabled={guardandoDrive || driveHabilitado === null}
+          className={`interruptor ${driveHabilitado ? 'interruptor--on' : 'interruptor--off'}`}
+        >
+          <span className="interruptor__palanca" />
+          <span className="interruptor__texto">
+            {driveHabilitado === null ? '…' : driveHabilitado ? 'Habilitado' : 'Deshabilitado'}
+          </span>
+        </button>
+      </section>
 
       <section className="web-pagina">
         <div className="web-pagina__texto">

@@ -1119,7 +1119,130 @@ async function buscarUltimaInspeccionMotores() {
     .sort((a, b) => String(a.documento.codigo).localeCompare(String(b.documento.codigo), undefined, { numeric: true }));
 }
 
+// ------------------------------------------------------------
+// CONSULTAS EXACTAS DEL INVENTARIO DE MOTORES
+// ------------------------------------------------------------
+// Igual que en MWD, los conteos y listados ("¿cuántos motores tenemos?") se
+// resuelven leyendo los registros sincronizados, sin embeddings ni Gemini:
+// la respuesta es exacta y tarda milisegundos.
+
+// Palabras en español o variantes que el personal usa para cada tipo de equipo
+// (campo metadata_original.nombre del inventario de Motores).
+const SINONIMOS_TIPO_MOTOR = {
+  MOTOR: ['motor', 'pdm'],
+  STATOR: ['stator', 'estator'],
+  ROTOR: ['rotor'],
+  STB: ['stb', 'estabilizador'],
+  JAR: ['jar', 'martillo'],
+  'X-OVER': ['x over', 'xover', 'crossover', 'cross over'],
+  REPUESTO: ['repuesto'],
+};
+
+// Singular sencillo para el español y el inglés del inventario:
+// motores -> motor, estabilizadores -> estabilizador, jars -> jar, ubhos -> ubho.
+function terminosMotor(texto) {
+  return (normalizarConsultaInventario(texto).match(/[\p{L}\p{N}]+/gu) || [])
+    .map((termino) => {
+      if (/(?:or|on)es$/.test(termino)) return termino.slice(0, -2);
+      if (termino.length > 2 && termino.endsWith('s') && !termino.endsWith('ss')) return termino.slice(0, -1);
+      return termino;
+    });
+}
+
+let tiposMotorEnCache = [];
+let cacheTiposMotorExpira = 0;
+
+async function obtenerTiposMotor() {
+  if (cacheTiposMotorExpira > Date.now()) return tiposMotorEnCache;
+  // Solo lectura: si la colección aún no existe, distinct devuelve [] y la
+  // consulta sigue por el RAG normal. No se llama a prepararColeccionesInventario
+  // porque sus listCollections añaden ~0,5 s a cada mensaje del chat.
+  const nombres = await obtenerColeccionVectores('motores').distinct(
+    'metadata_original.nombre',
+    { tipo: INVENTORIES.motores.tipo, 'metadata_original.nombre': { $type: 'string', $ne: '' } }
+  );
+  tiposMotorEnCache = nombres
+    .map((nombre) => String(nombre).trim())
+    .filter(Boolean)
+    .map((nombre) => ({
+      nombre,
+      variantes: [
+        terminosMotor(nombre),
+        ...(SINONIMOS_TIPO_MOTOR[nombre.toUpperCase()] || []).map(terminosMotor),
+      ].filter((terminos) => terminos.length),
+    }))
+    .filter((tipo) => tipo.variantes.length);
+  cacheTiposMotorExpira = Date.now() + 60 * 1000;
+  return tiposMotorEnCache;
+}
+
+function contieneSecuencia(terminosConsulta, terminos) {
+  return terminosConsulta.some((_, inicio) => (
+    terminos.every((termino, indice) => terminosConsulta[inicio + indice] === termino)
+  ));
+}
+
+/**
+ * Devuelve la consulta clasificada si la pregunta pide contar o listar un tipo
+ * de equipo del inventario de Motores (o el inventario completo); si no, null.
+ */
+async function clasificarConsultaMotores(pregunta) {
+  const texto = normalizarConsultaInventario(pregunta);
+  const pideConteo = /\b(?:cuant\w*|cantidad|numero|total|how\s+many)\b/.test(texto);
+  const pideListado = /\b(?:cuales|lista\w*|enumer\w*|nombra\w*|muestra\w*|detall\w*)\b/.test(texto);
+  if (!pideConteo && !pideListado) return null;
+
+  // "inventario de motores" o "rack motores" nombran el inventario o el lugar,
+  // no el tipo MOTOR; se quitan antes de buscar el tipo pedido.
+  const sinInventario = texto
+    .replace(/\binventario\s+de\s+motores\b/g, ' inventariomotores ')
+    .replace(/\brack\s+(?:de\s+)?motores\b/g, ' ');
+  const terminos = terminosMotor(sinInventario);
+  const tipos = await obtenerTiposMotor();
+  const encontrados = tipos
+    .filter((tipo) => tipo.variantes.some((variante) => contieneSecuencia(terminos, variante)))
+    .sort((a, b) => Math.max(...b.variantes.map((v) => v.length)) - Math.max(...a.variantes.map((v) => v.length)));
+
+  const inventarioCompleto = !encontrados.length
+    && /\binventariomotores\b/.test(sinInventario)
+    && /\b(?:equipo|equipos|registro|registros|herramienta|herramientas|item|items)\b/.test(sinInventario);
+  if (!encontrados.length && !inventarioCompleto) return null;
+
+  const seccion = /\b(?:12[.,]25|12\s+1\/4)\b/.test(texto)
+    ? '12,25'
+    : /\b(?:8[.,]5|8\s+1\/2)\b/.test(texto)
+      ? '8,5'
+      : null;
+  const estado = /\binoperativ\w*\b/.test(texto)
+    ? 'INOPERATIVO'
+    : /\boperativ\w*\b/.test(texto)
+      ? 'OPERATIVO'
+      : null;
+
+  return {
+    tipos: encontrados.map((tipo) => tipo.nombre),
+    inventarioCompleto,
+    seccion,
+    estado,
+    pideListado,
+  };
+}
+
+async function buscarEquiposMotores({ tipos = [], seccion = null, estado = null } = {}) {
+  const filtro = { tipo: INVENTORIES.motores.tipo };
+  if (tipos.length) filtro['metadata_original.nombre'] = { $in: tipos };
+  if (seccion) filtro['metadata_original.seccion'] = seccion;
+  if (estado) filtro['metadata_original.estado'] = estado;
+  const documentos = await obtenerColeccionVectores('motores')
+    .find(filtro, { projection: { embedding: 0 } })
+    .toArray();
+  return documentos.sort((a, b) => String(a.codigo)
+    .localeCompare(String(b.codigo), undefined, { numeric: true }));
+}
+
 module.exports = {
+  clasificarConsultaMotores,
+  buscarEquiposMotores,
   iniciarSincronizacion,
   obtenerEstados,
   buscarInventario,

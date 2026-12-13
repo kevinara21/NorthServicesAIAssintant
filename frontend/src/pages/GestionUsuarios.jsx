@@ -1,13 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { FiCheckCircle, FiXCircle, FiX } from 'react-icons/fi';
+import { FiAlertTriangle, FiCheckCircle, FiTrash2, FiX, FiXCircle } from 'react-icons/fi';
 import { apiFetch } from '../services/api';
 import OilLoader from '../components/common/OilLoader';
 
-export default function GestionUsuarios({ token }) {
+export default function GestionUsuarios({ token, uid }) {
   const [usuarios, setUsuarios] = useState([]);
   const [cargando, setCargando] = useState(true);
   const [modalNuevo, setModalNuevo] = useState(null);
   const [valorNuevo, setValorNuevo] = useState('');
+  const [modalEliminar, setModalEliminar] = useState(null);
+  const [eliminando, setEliminando] = useState(null);
 
   // =========================================================
   // CARGAR USUARIOS
@@ -180,6 +182,37 @@ export default function GestionUsuarios({ token }) {
   };
 
   // =========================================================
+  // ELIMINAR USUARIO (BORRADO DEFINITIVO)
+  // =========================================================
+  const confirmarEliminacion = async () => {
+    if (!modalEliminar) return;
+    const userId = modalEliminar.uid || modalEliminar.id;
+    if (!userId) return;
+
+    setEliminando(userId);
+    try {
+      const res = await apiFetch(`/api/admin/usuarios/${userId}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`
+        }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'No se pudo dar de baja al usuario.');
+      }
+      setModalEliminar(null);
+      await cargarUsuarios();
+    } catch (err) {
+      console.error('Error al eliminar usuario:', err);
+      alert(`Error al eliminar usuario: ${err.message}`);
+      await cargarUsuarios();
+    } finally {
+      setEliminando(null);
+    }
+  };
+
+  // =========================================================
   // CARGANDO
   // =========================================================
   if (cargando) {
@@ -264,6 +297,10 @@ export default function GestionUsuarios({ token }) {
 
               <th style={{ padding: '12px' }}>
                 Estado
+              </th>
+
+              <th style={{ padding: '12px' }}>
+                Acciones
               </th>
             </tr>
           </thead>
@@ -435,6 +472,37 @@ export default function GestionUsuarios({ token }) {
                       <span className="user-toggle-knob" aria-hidden="true" />
                     </button>
                   </td>
+
+                  {/* ===============================
+                      ACCIONES
+                  ================================ */}
+                  <td
+                    data-label="Acciones"
+                    style={{ padding: '12px' }}
+                  >
+                    <button
+                      type="button"
+                      className="btn-monitoreo-pozo-danger"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        minHeight: '32px',
+                        padding: '6px 10px',
+                        fontSize: '12px'
+                      }}
+                      disabled={userId === uid || eliminando === userId}
+                      title={
+                        userId === uid
+                          ? 'No puedes eliminar tu propia cuenta'
+                          : `Eliminar a ${u.nombre || ''} ${u.apellido || ''}`.trim()
+                      }
+                      onClick={() => setModalEliminar(u)}
+                    >
+                      <FiTrash2 aria-hidden="true" />
+                      {eliminando === userId ? 'Eliminando…' : 'Eliminar'}
+                    </button>
+                  </td>
                 </tr>
               );
             })}
@@ -507,6 +575,78 @@ export default function GestionUsuarios({ token }) {
                   onClick={confirmarNuevo}
                 >
                   Guardar
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modalEliminar && (
+        <div
+          className="modal-overlay modal-monitoreo-pozo-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="usuario-eliminar-titulo"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setModalEliminar(null);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') setModalEliminar(null);
+          }}
+        >
+          <div className="modal-monitoreo-pozo modal-monitoreo-pozo-confirmacion">
+            <header className="modal-monitoreo-pozo-header">
+              <div>
+                <span className="dashboard-eyebrow">Gestión de usuarios</span>
+                <h2 id="usuario-eliminar-titulo" style={{ margin: '4px 0 0', color: '#fff', fontSize: 20 }}>
+                  Eliminar usuario
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="modal-monitoreo-pozo-close"
+                onClick={() => setModalEliminar(null)}
+                aria-label="Cerrar"
+              >
+                <FiX aria-hidden="true" />
+              </button>
+            </header>
+
+            <div className="modal-monitoreo-pozo-body">
+              <div className="papelera-confirmacion">
+                <span className="papelera-confirmacion-icono" aria-hidden="true">
+                  <FiAlertTriangle />
+                </span>
+                <div>
+                  <strong>
+                    ¿Dar de baja a {modalEliminar.nombre} {modalEliminar.apellido}?
+                  </strong>
+                  <p>
+                    Se eliminará de Firebase Authentication y de la base de datos.
+                    El usuario no podrá iniciar sesión y esta acción no se puede deshacer.
+                    Los archivos y recursos que subió permanecen, pero quedarán sin un
+                    usuario propietario válido.
+                  </p>
+                </div>
+              </div>
+
+              <div className="modal-monitoreo-pozo-actions">
+                <button
+                  type="button"
+                  className="btn-monitoreo-pozo-cancel"
+                  onClick={() => setModalEliminar(null)}
+                >
+                  <FiX aria-hidden="true" /> Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="panel-conocimiento__peligro-boton panel-conocimiento__peligro-boton--solido"
+                  disabled={eliminando === (modalEliminar.uid || modalEliminar.id)}
+                  onClick={confirmarEliminacion}
+                >
+                  <FiTrash2 aria-hidden="true" />
+                  {eliminando === (modalEliminar.uid || modalEliminar.id) ? 'Eliminando…' : 'Sí, eliminar'}
                 </button>
               </div>
             </div>

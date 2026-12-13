@@ -25,7 +25,6 @@ export default function ThemeToggle({ className = '' }) {
       title={etiqueta}
     >
       {oscuro ? <FiSun aria-hidden="true" /> : <FiMoon aria-hidden="true" />}
-      <span className="theme-toggle-label">{oscuro ? 'Modo claro' : 'Modo oscuro'}</span>
     </button>
   );
 }

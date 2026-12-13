@@ -89,8 +89,10 @@ function formatearDuracionRespuesta(ms) {
 }
 
 const estilosEnlaceChat = {
-  color: 'var(--color-primary-text)',
+  color: 'var(--color-link)',
   textDecoration: 'underline',
+  textDecorationThickness: '1.5px',
+  textUnderlineOffset: '2px',
   fontWeight: 600,
   wordBreak: 'break-all',
 };
@@ -343,14 +345,20 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
     [/\bkg\b/gi, 'kilogramos'],
     [/\blb\b/gi, 'libras'],
     [/\bm3\b/gi, 'metroscúbicos'],
-    [/\bL\b/g, 'litros'],
+    // Las unidades de una sola letra (L, V, A) solo se expanden cuando van
+    // después de una cifra y un espacio: "5 L", "12 A". Si se aplicaran a
+    // cualquier palabra suelta, la razón social "S.R.L." se leería
+    // "S.R.litros" y "S.A." como "S.amperios". El grupo conserva la cifra y el
+    // espacio, y el número de palabras no cambia, así que el sombreado sigue
+    // alineado con el texto visible.
+    [/(\d\s+)L\b/g, '$1litros'],
     [/\bgal\b/gi, 'galones'],
     [/\bbbl\b/gi, 'barriles'],
     // Temperatura y eléctrico
     [/\b°C\b/g, 'gradoscentígrados'],
     [/\b°F\b/g, 'gradosfahrenheit'],
-    [/\bV\b/g, 'voltios'],
-    [/\bA\b/g, 'amperios'],
+    [/(\d\s+)V\b/g, '$1voltios'],
+    [/(\d\s+)A\b/g, '$1amperios'],
     [/\bHz\b/g, 'hertz'],
     [/\bkHz\b/g, 'kilohertz'],
   ];
