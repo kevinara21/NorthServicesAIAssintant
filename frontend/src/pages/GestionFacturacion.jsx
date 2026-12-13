@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { FiCopy, FiEdit2, FiEye, FiEyeOff, FiPlus, FiRefreshCw, FiSave, FiX, FiCheckCircle, FiXCircle } from 'react-icons/fi';
+import { FiBell, FiCopy, FiEdit2, FiEye, FiEyeOff, FiPlus, FiRefreshCw, FiSave, FiX, FiCheckCircle, FiXCircle } from 'react-icons/fi';
 import { apiFetch } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 import OilLoader from '../components/common/OilLoader';
+import RecordatoriosStarlink from '../components/RecordatoriosStarlink';
 
 function obtenerFechaActual() {
   const hoy = new Date();
@@ -52,6 +53,7 @@ export default function GestionFacturacion({ token }) {
   const [pozoSeleccionado, setPozoSeleccionado] = useState(null);
   const [mostrarContrasena, setMostrarContrasena] = useState(false);
   const [mostrarContrasenaDetalle, setMostrarContrasenaDetalle] = useState(false);
+  const [recordatoriosAbierto, setRecordatoriosAbierto] = useState(false);
   const { notificarError, notificarExito } = useNotification();
 
   const cargarPozos = async () => {
@@ -80,7 +82,8 @@ export default function GestionFacturacion({ token }) {
   const cambiarCampo = (campo, valor) => {
     setFormulario((actual) => ({
       ...actual,
-      [campo]: campo === 'estadoActivo' ? valor === 'true' : valor, // Convertir string a boolean
+      // El selector de estado puede enviar booleano o texto: ambos se guardan como booleano.
+      [campo]: campo === 'estadoActivo' ? (valor === true || valor === 'true') : valor,
       ...(campo === 'fechaInicioPeriodo'
         ? {
           diaInicioPeriodo: valor ? Number(valor.slice(-2)) : '',
@@ -205,8 +208,18 @@ export default function GestionFacturacion({ token }) {
           >
             <FiPlus /> Agregar Starlink
           </button>
+          <button
+            className="profile-secondary-button"
+            onClick={() => setRecordatoriosAbierto(true)}
+          >
+            <FiBell /> Recordatorios por correo
+          </button>
         </div>
       </div>
+
+      {recordatoriosAbierto && (
+        <RecordatoriosStarlink token={token} onCerrar={() => setRecordatoriosAbierto(false)} />
+      )}
 
       {modalAbierto && (
         <div className="modal-overlay modal-monitoreo-pozo-overlay" role="dialog" aria-modal="true" aria-label="Gestión de Starlink" onClick={(event) => { if (event.target === event.currentTarget) setModalAbierto(false); }}>

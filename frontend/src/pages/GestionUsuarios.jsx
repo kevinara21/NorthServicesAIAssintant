@@ -358,6 +358,7 @@ export default function GestionUsuarios({ token, uid }) {
                     style={{ padding: '12px' }}
                   >
                     <select
+                      className="admin-users-select"
                       value={areaActual}
                       onChange={(e) =>
                         manejarCambioSelect(
@@ -366,13 +367,6 @@ export default function GestionUsuarios({ token, uid }) {
                           e.target.value
                         )
                       }
-                      style={{
-                        padding: '4px 8px',
-                        borderRadius: '4px',
-                        border: '1px solid var(--color-border-strong)',
-                        background: 'var(--color-surface)',
-                        cursor: 'pointer'
-                      }}
                     >
                       {!areasDisponibles.includes(areaActual) && (
                         <option value={areaActual}>
@@ -401,6 +395,7 @@ export default function GestionUsuarios({ token, uid }) {
                     style={{ padding: '12px' }}
                   >
                     <select
+                      className="admin-users-select"
                       value={rolActual}
                       onChange={(e) =>
                         manejarCambioSelect(
@@ -409,13 +404,6 @@ export default function GestionUsuarios({ token, uid }) {
                           e.target.value
                         )
                       }
-                      style={{
-                        padding: '4px 8px',
-                        borderRadius: '4px',
-                        border: '1px solid var(--color-border-strong)',
-                        background: 'var(--color-surface)',
-                        cursor: 'pointer'
-                      }}
                     >
                       {!rolesDisponibles.includes(rolActual) && (
                         <option value={rolActual}>
@@ -482,15 +470,7 @@ export default function GestionUsuarios({ token, uid }) {
                   >
                     <button
                       type="button"
-                      className="btn-monitoreo-pozo-danger"
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        minHeight: '32px',
-                        padding: '6px 10px',
-                        fontSize: '12px'
-                      }}
+                      className="btn-monitoreo-pozo-danger admin-users-eliminar"
                       disabled={userId === uid || eliminando === userId}
                       title={
                         userId === uid

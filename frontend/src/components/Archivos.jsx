@@ -882,7 +882,16 @@ const respuesta = await apiFetch('/api/rag/categorias', {
         {cargandoInicial ? <OilLoader label="Cargando archivos" inline /> : archivosFiltrados.length === 0 ? <p>{busqueda ? 'No hay archivos que coincidan con la búsqueda.' : 'No hay archivos colaborativos todavía.'}</p> : archivosFiltrados.map((item) => {
           const puedeEliminar = puedeEliminarItem(item);
           const seleccionado = idsSeleccionados.includes(item.id);
-          return <article key={item.id} className={`file-card${seleccionado ? ' selected' : ''}`}>
+          // En modo selección, tocar cualquier parte de la tarjeta marca o
+          // desmarca el archivo. Los botones (descargar, versiones, papelera),
+          // enlaces y el propio checkbox siguen funcionando por su cuenta.
+          const alternarDesdeTarjeta = (evento) => {
+            if (!modoSeleccion) return;
+            if (evento.target.closest('button, a, input, label, select, textarea')) return;
+            if (window.getSelection?.()?.toString()) return;
+            alternarSeleccion(item.id);
+          };
+          return <article key={item.id} className={`file-card${seleccionado ? ' selected' : ''}${modoSeleccion ? ' file-card--seleccionable' : ''}`} onClick={alternarDesdeTarjeta}>
             <div className="file-card-main">
               {modoSeleccion && (
                 <input type="checkbox" className="file-card-checkbox" checked={seleccionado} onChange={() => alternarSeleccion(item.id)} aria-label={`Seleccionar ${item.nombre || item.nombreArchivo}`} />

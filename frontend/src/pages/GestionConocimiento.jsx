@@ -60,6 +60,8 @@ export default function GestionConocimiento({ token }) {
   // Interruptor global de Google Drive (aplica a todos los usuarios).
   const [driveHabilitado, setDriveHabilitado] = useState(null);
   const [guardandoDrive, setGuardandoDrive] = useState(false);
+  // Interruptor de la web de la empresa como fuente del asistente.
+  const [guardandoWeb, setGuardandoWeb] = useState(false);
   const { notificarExito, notificarError } = useNotification();
 
   const cabeceras = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
@@ -221,6 +223,31 @@ export default function GestionConocimiento({ token }) {
       notificarError(error.message);
     } finally {
       setGuardandoDrive(false);
+    }
+  };
+
+  const webHabilitada = estadoWeb ? estadoWeb.habilitada !== false : null;
+
+  const alternarWeb = async () => {
+    if (guardandoWeb || webHabilitada === null) return;
+    const nuevoValor = !webHabilitada;
+    setGuardandoWeb(true);
+    try {
+      const respuesta = await apiFetch('/api/admin/web-empresa', {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ habilitado: nuevoValor }),
+      });
+      const datos = await respuesta.json();
+      if (!respuesta.ok) throw new Error(datos.error || 'No se pudo cambiar la página web.');
+      setEstadoWeb((actual) => ({ ...(actual || {}), habilitada: datos.habilitado }));
+      notificarExito(datos.habilitado
+        ? 'El asistente vuelve a consultar la página web para todos los usuarios.'
+        : 'El asistente dejó de consultar la página web. Los enlaces siguen visibles.');
+    } catch (error) {
+      notificarError(error.message);
+    } finally {
+      setGuardandoWeb(false);
     }
   };
 
@@ -536,7 +563,8 @@ const alternarActiva = async (categoria) => {
       <p className="panel-conocimiento__intro">
         Decide qué fuentes de conocimiento puede consultar cada rol.
         El Administrador tiene acceso total a todas las categorías.
-        Google Drive no se restringe por rol: se habilita o deshabilita para todos los usuarios a la vez.
+        Google Drive y la página web no se restringen por rol: se habilitan o deshabilitan para todos los usuarios a la vez.
+        Deshabilitarlos solo evita que el asistente los consulte; los enlaces siguen visibles.
       </p>
 
       <section className="web-pagina">
@@ -544,7 +572,7 @@ const alternarActiva = async (categoria) => {
           <strong className="web-pagina__titulo">Google Drive (reportes de operaciones)</strong>
           <small className="web-pagina__detalle">
             {driveHabilitado === false
-              ? 'Deshabilitado: el asistente no consulta Drive y el acceso a la carpeta compartida se oculta para todos.'
+              ? 'Deshabilitado: el asistente no consulta Drive. El enlace a la carpeta compartida sigue visible para todos.'
               : 'Habilitado: el asistente consulta los reportes de Drive cuando la pregunta trata de reportes, para todos los usuarios.'}
           </small>
         </div>
@@ -568,15 +596,31 @@ const alternarActiva = async (categoria) => {
         <div className="web-pagina__texto">
           <strong className="web-pagina__titulo">Información de la página web</strong>
           <small className="web-pagina__detalle">
-            Lee la página oficial de North Services y actualiza la información institucional del asistente
+            {webHabilitada === false
+              ? 'Deshabilitada: el asistente no consulta la página web. Los enlaces a la página siguen visibles para todos.'
+              : 'Lee la página oficial de North Services y actualiza la información institucional del asistente'}
           </small>
           {estadoWeb?.ultimaActualizacion && !actualizandoWeb && (
             <small className="web-pagina__detalle">
               Última actualización: {new Date(estadoWeb.ultimaActualizacion).toLocaleString('es-PE', { timeZone: 'America/Lima' })}
-              {estadoWeb.fragmentos ? ` · ${estadoWeb.fragmentos} fragmentos` : ''}
             </small>
           )}
         </div>
+        <div className="web-pagina__controles">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={webHabilitada === true}
+          aria-label={`Página web: ${webHabilitada ? 'habilitada' : 'deshabilitada'}`}
+          onClick={alternarWeb}
+          disabled={guardandoWeb || webHabilitada === null}
+          className={`interruptor ${webHabilitada ? 'interruptor--on' : 'interruptor--off'}`}
+        >
+          <span className="interruptor__palanca" />
+          <span className="interruptor__texto">
+            {webHabilitada === null ? '…' : webHabilitada ? 'Habilitada' : 'Deshabilitada'}
+          </span>
+        </button>
         <button
           type="button"
           className="web-pagina__boton"
@@ -587,6 +631,7 @@ const alternarActiva = async (categoria) => {
           <FiRefreshCw className={actualizandoWeb ? 'web-pagina__giro' : undefined} aria-hidden="true" />
           {actualizandoWeb ? 'Actualizando…' : 'Actualizar página'}
         </button>
+        </div>
       </section>
 
       {avisoWeb && (

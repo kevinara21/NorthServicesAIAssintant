@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { FiCheck, FiCheckCircle, FiEye, FiEyeOff, FiKey, FiLock, FiSave, FiSend } from 'react-icons/fi';
+import { useRef, useState } from 'react';
+import { FiCamera, FiCheck, FiCheckCircle, FiEye, FiEyeOff, FiKey, FiLock, FiSave, FiSend, FiTrash2 } from 'react-icons/fi';
 import { EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
 import { auth } from '../services/firebaseConfig';
 import { apiJson } from '../services/api';
@@ -7,8 +7,81 @@ import { useNotification } from '../context/NotificationContext';
 import useCountdown, { formatearSegundos } from '../hooks/useCountdown';
 
 const OTP_DIARIO = 5;
+const LADO_FOTO_PERFIL = 400;
+const CALIDAD_FOTO_PERFIL = 0.9;
+const TAMANO_MAXIMO_ORIGINAL = 15 * 1024 * 1024;
 
-export default function Perfil({ usuario, token, onUsuarioActualizado }) {
+function cargarImagen(archivo) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(archivo);
+    const imagen = new Image();
+    imagen.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(imagen);
+    };
+    imagen.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('No se pudo leer la imagen. Prueba con un archivo JPG o PNG.'));
+    };
+    imagen.src = url;
+  });
+}
+
+// Comprime la foto sin que se note: se recorta al centro en un cuadrado y se
+// reduce a 400x400 por pasos de la mitad (reducir de golpe una foto de 4000 px
+// la deja pixelada). Se guarda en WebP con calidad 0.9, que pesa mucho menos
+// que JPEG a la misma calidad; si el navegador no sabe generar WebP, JPEG.
+// Una foto de cámara de 3-8 MB queda en unos 20-50 KB, nítida en el avatar.
+async function prepararFotoPerfil(archivo) {
+  const imagen = await cargarImagen(archivo);
+  const lado = Math.min(imagen.naturalWidth, imagen.naturalHeight);
+  let lienzo = document.createElement('canvas');
+  lienzo.width = lado;
+  lienzo.height = lado;
+  let contexto = lienzo.getContext('2d');
+  contexto.drawImage(
+    imagen,
+    (imagen.naturalWidth - lado) / 2,
+    (imagen.naturalHeight - lado) / 2,
+    lado,
+    lado,
+    0,
+    0,
+    lado,
+    lado
+  );
+
+  let actual = lado;
+  while (actual > LADO_FOTO_PERFIL) {
+    const siguiente = Math.max(LADO_FOTO_PERFIL, Math.round(actual / 2));
+    const reducido = document.createElement('canvas');
+    reducido.width = siguiente;
+    reducido.height = siguiente;
+    const contextoReducido = reducido.getContext('2d');
+    contextoReducido.imageSmoothingEnabled = true;
+    contextoReducido.imageSmoothingQuality = 'high';
+    contextoReducido.drawImage(lienzo, 0, 0, siguiente, siguiente);
+    lienzo = reducido;
+    contexto = contextoReducido;
+    actual = siguiente;
+  }
+
+  // Fondo blanco para PNG con transparencia (JPEG no la admite).
+  const final = document.createElement('canvas');
+  final.width = actual;
+  final.height = actual;
+  const contextoFinal = final.getContext('2d');
+  contextoFinal.fillStyle = '#ffffff';
+  contextoFinal.fillRect(0, 0, actual, actual);
+  contextoFinal.drawImage(lienzo, 0, 0);
+
+  const webp = final.toDataURL('image/webp', CALIDAD_FOTO_PERFIL);
+  return webp.startsWith('data:image/webp')
+    ? webp
+    : final.toDataURL('image/jpeg', CALIDAD_FOTO_PERFIL);
+}
+
+export default function Perfil({ usuario, token, onUsuarioActualizado, fotoPerfilUrl = '' }) {
   const [nombre, setNombre] = useState(usuario?.nombre || '');
   const [apellido, setApellido] = useState(usuario?.apellido || '');
   const [telefono, setTelefono] = useState(usuario?.whatsapp || '');
@@ -22,6 +95,8 @@ export default function Perfil({ usuario, token, onUsuarioActualizado }) {
   const [repetirPassword, setRepetirPassword] = useState('');
   const [passwordVisible, setPasswordVisible] = useState({ actual: false, nueva: false, repetir: false });
   const { notificarExito, notificarError } = useNotification();
+  const [guardandoFoto, setGuardandoFoto] = useState(false);
+  const inputFotoRef = useRef(null);
 
   const { restante: espera, iniciar: iniciarEspera } = useCountdown(
     `otp:verificar-whatsapp:${usuario?.uid || 'anonimo'}`
@@ -45,6 +120,40 @@ export default function Perfil({ usuario, token, onUsuarioActualizado }) {
     } catch (error) {
       notificarError(error.message, { titulo: 'No se pudo actualizar el perfil', duracion: 5500 });
     } finally { setCargando(false); }
+  };
+
+  const cambiarFoto = async (event) => {
+    const archivo = event.target.files?.[0];
+    event.target.value = '';
+    if (!archivo) return;
+    if (!/^image\/(jpeg|png|webp|gif|bmp)$/i.test(archivo.type)) {
+      notificarError('Elige una imagen JPG, PNG o WebP.', { titulo: 'Formato no válido', duracion: 5000 });
+      return;
+    }
+    if (archivo.size > TAMANO_MAXIMO_ORIGINAL) {
+      notificarError('La imagen supera los 15 MB. Elige una más liviana.', { titulo: 'Imagen muy grande', duracion: 5000 });
+      return;
+    }
+    setGuardandoFoto(true);
+    try {
+      const foto = await prepararFotoPerfil(archivo);
+      const data = await llamada('/api/perfil/foto', { method: 'PUT', body: JSON.stringify({ foto }) });
+      onUsuarioActualizado({ ...usuario, fotoPerfilVersion: data.usuario?.fotoPerfilVersion || Date.now() });
+      notificarExito('Tu foto de perfil se actualizó.', { titulo: 'Foto actualizada', duracion: 4000 });
+    } catch (error) {
+      notificarError(error.message, { titulo: 'No se pudo guardar la foto', duracion: 5500 });
+    } finally { setGuardandoFoto(false); }
+  };
+
+  const quitarFoto = async () => {
+    setGuardandoFoto(true);
+    try {
+      await llamada('/api/perfil/foto', { method: 'DELETE' });
+      onUsuarioActualizado({ ...usuario, fotoPerfilVersion: 0 });
+      notificarExito('Se quitó tu foto de perfil.', { titulo: 'Foto eliminada', duracion: 4000 });
+    } catch (error) {
+      notificarError(error.message, { titulo: 'No se pudo quitar la foto', duracion: 5500 });
+    } finally { setGuardandoFoto(false); }
   };
 
   const enviarCodigo = async () => {
@@ -115,8 +224,55 @@ export default function Perfil({ usuario, token, onUsuarioActualizado }) {
         <p>Administra tus datos de acceso y verifica el número asociado a tu cuenta.</p>
       </div>
       <div className="profile-panel profile-panel-unified">
+        <div className="profile-foto">
+          <div className="profile-foto__avatar" aria-hidden="true">
+            {fotoPerfilUrl
+              ? <img src={fotoPerfilUrl} alt="" />
+              : <span>{(usuario?.nombre || 'U').charAt(0).toUpperCase()}</span>}
+          </div>
+          <div className="profile-foto__info">
+            <strong>Foto de perfil</strong>
+            <small>Se muestra en la esquina superior junto a tu correo. JPG, PNG o WebP.</small>
+            <div className="profile-foto__acciones">
+              <input
+                ref={inputFotoRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={cambiarFoto}
+                hidden
+              />
+              <button
+                type="button"
+                className="profile-foto__boton"
+                onClick={() => inputFotoRef.current?.click()}
+                disabled={guardandoFoto}
+              >
+                <FiCamera aria-hidden="true" /> {guardandoFoto ? 'Guardando…' : usuario?.fotoPerfilVersion ? 'Cambiar foto' : 'Subir foto'}
+              </button>
+              {Boolean(usuario?.fotoPerfilVersion) && (
+                <button
+                  type="button"
+                  className="profile-foto__boton profile-foto__boton--quitar"
+                  onClick={quitarFoto}
+                  disabled={guardandoFoto}
+                >
+                  <FiTrash2 aria-hidden="true" /> Quitar
+                </button>
+              )}
+            </div>
+          </div>
+          {/* Guarda los datos personales del formulario de abajo. */}
+          <button
+            className="profile-primary-button profile-foto__guardar"
+            type="submit"
+            form="perfil-datos-form"
+            disabled={cargando}
+          >
+            <FiSave aria-hidden="true" /> Guardar cambios
+          </button>
+        </div>
         <h3>Datos personales</h3>
-        <form onSubmit={guardarPerfil}>
+        <form id="perfil-datos-form" onSubmit={guardarPerfil}>
           <div className="profile-personal-grid">
             {/* Fila 1: Nombre, Apellido, Canal de código OTP */}
             <label>
@@ -162,33 +318,26 @@ export default function Perfil({ usuario, token, onUsuarioActualizado }) {
               )}
             </div>
 
-            {/* Fila 3: Guardar cambios (abajo de Correo, mismo ancho con icono), Estado / OTP */}
-            <div className="profile-action-wrapper">
-              <button className="profile-secondary-button profile-btn-full" type="submit" disabled={cargando}>
-                <FiSave /> Guardar cambios
-              </button>
-            </div>
-            <div>
-              {otpEnviado ? (
+            {/* Fila 3: Código OTP y Verificar, o el aviso de número verificado.
+                Solo se pintan cuando hay algo que mostrar, para no dejar una
+                fila vacía (Guardar cambios está junto a la foto). */}
+            {otpEnviado ? (
+              <>
                 <label>
                   Código OTP
                   <input value={codigo} onChange={(event) => setCodigo(event.target.value.replace(/\D/g, '').slice(0, 6))} inputMode="numeric" maxLength="6" placeholder="Ingresa 6 dígitos" required />
                 </label>
-              ) : (
-                usuario?.whatsappVerificado && telefono === usuario.whatsapp && (
-                  <div className="profile-verified-badge"><FiCheckCircle /> Número verificado</div>
-                )
-              )}
-            </div>
-            <div>
-              {otpEnviado && (
                 <div className="profile-action-wrapper">
                   <button className="profile-primary-button profile-btn-full" type="button" onClick={verificarCodigo} disabled={cargando}>
                     <FiCheck /> Verificar número
                   </button>
                 </div>
-              )}
-            </div>
+              </>
+            ) : (
+              usuario?.whatsappVerificado && telefono === usuario.whatsapp && (
+                <div className="profile-verified-badge"><FiCheckCircle /> Número verificado</div>
+              )
+            )}
           </div>
         </form>
 

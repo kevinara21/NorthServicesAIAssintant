@@ -47,6 +47,11 @@ function normalizarUsuario(uid, data) {
     rolOriginal: rol,
     area: data.area || data.departamento || '',
     estado: data.estado || 'pendiente',
+    // Versión de la foto de perfil (marca de tiempo de la última subida). El
+    // archivo vive en storage/perfiles y se descarga con GET /api/perfil/foto;
+    // 0 = sin foto. Un data URL antiguo en `fotoPerfil` también cuenta como foto.
+    fotoPerfilVersion: Number(data.fotoPerfilVersion)
+      || (typeof data.fotoPerfil === 'string' && data.fotoPerfil.startsWith('data:image/') ? 1 : 0),
   };
 }
 

@@ -18,15 +18,18 @@
 const crypto = require('node:crypto');
 const log = require('../utils/logger');
 const { getDB } = require('../db/mongodb');
-const { db: firestore } = require('../firebaseAdmin');
 const rag = require('./rag.service');
 
 const ORIGEN = 'web_empresa';
 const CATEGORIA_ID = 'web_empresa';
 const CATEGORIA_NOMBRE = 'Web de la Empresa';
-// Estado de la última actualización en Firestore.
-const COLECCION_ESTADO = 'estado_web_empresa';
-const ID_ESTADO = 'web_empresa';
+// Estado de la última actualización y el interruptor de esta fuente: viven en
+// MongoDB (configuracion_sistema, junto al interruptor de Google Drive), donde
+// ya están los fragmentos de la web.
+const COLECCION_CONFIG = 'configuracion_sistema';
+const ID_CONFIG = 'web_empresa';
+const TTL_CACHE_HABILITADO_MS = 15000;
+let cacheHabilitado = { valor: true, expira: 0 };
 
 const BASE_URL = (process.env.WEB_EMPRESA_URL || 'https://northservices.com.pe/').replace(/\/$/, '/');
 const MAX_PAGINAS = parseInt(process.env.WEB_EMPRESA_MAX_PAGINAS || '25', 10);
@@ -332,9 +335,10 @@ async function actualizarInformacionWeb({ generarEmbedding, onProgress = () => {
     mensaje: `Información de la web actualizada: ${paginas.length} página(s) y ${insercion.escritos || vectores.length} fragmento(s) indexados.`,
   };
 
-  await firestore.collection(COLECCION_ESTADO).doc(ID_ESTADO).set(
-    { ...resumen, actualizadoPor: 'web_empresa' },
-    { merge: true }
+  await getDB().collection(COLECCION_CONFIG).updateOne(
+    { _id: ID_CONFIG },
+    { $set: { ultimaActualizacion: { ...resumen, actualizadoPor: 'web_empresa' } } },
+    { upsert: true }
   );
 
   onProgress(resumen.mensaje);
@@ -481,19 +485,46 @@ async function buscarEnWebEmpresa(vectorConsulta, limite = LIMITE_RESULTADOS) {
 }
 
 // Estado que se muestra junto al botón de actualizar.
+// Interruptor de la fuente "web de la empresa" para el asistente. Apagado, el
+// chat deja de buscar en la web; los enlaces a la página siguen visibles en la
+// interfaz porque son enlaces globales. Por defecto está encendido.
+async function estaHabilitada() {
+  if (cacheHabilitado.expira > Date.now()) return cacheHabilitado.valor;
+  try {
+    const config = await getDB().collection(COLECCION_CONFIG).findOne(
+      { _id: ID_CONFIG },
+      { projection: { habilitado: 1 } }
+    );
+    cacheHabilitado = { valor: config?.habilitado !== false, expira: Date.now() + TTL_CACHE_HABILITADO_MS };
+  } catch (error) {
+    log.warn(`[WEB] No se pudo leer el interruptor; se mantiene el último valor: ${error.message}`);
+  }
+  return cacheHabilitado.valor;
+}
+
+async function guardarHabilitada(habilitado, usuario) {
+  await getDB().collection(COLECCION_CONFIG).updateOne(
+    { _id: ID_CONFIG },
+    { $set: { habilitado, habilitadoActualizadoEn: new Date(), habilitadoActualizadoPor: usuario || null } },
+    { upsert: true }
+  );
+  cacheHabilitado = { valor: habilitado, expira: Date.now() + TTL_CACHE_HABILITADO_MS };
+}
+
 async function obtenerEstado() {
   try {
-    const [fragmentos, registro] = await Promise.all([
+    const [fragmentos, config] = await Promise.all([
       getDB().collection(rag.COLECCION).countDocuments({
         tipoFuente: ORIGEN,
         activo: { $ne: false },
       }),
-      firestore.collection(COLECCION_ESTADO).doc(ID_ESTADO).get(),
+      getDB().collection(COLECCION_CONFIG).findOne({ _id: ID_CONFIG }),
     ]);
-    const datos = registro.exists ? registro.data() : null;
+    const datos = config?.ultimaActualizacion || null;
 
     return {
       url: BASE_URL,
+      habilitada: config?.habilitado !== false,
       fragmentos,
       indexada: fragmentos > 0,
       actualizando: estaActualizando(),
@@ -503,6 +534,7 @@ async function obtenerEstado() {
   } catch (error) {
     return {
       url: BASE_URL,
+      habilitada: cacheHabilitado.valor,
       fragmentos: 0,
       indexada: false,
       actualizando: estaActualizando(),
@@ -522,6 +554,8 @@ module.exports = {
   buscarEnWebEmpresa,
   obtenerEstado,
   estaActualizando,
+  estaHabilitada,
+  guardarHabilitada,
   // Se exportan para poder probarlas sin rastrear la web entera.
   htmlAPlainText,
   dividirTextoEnBloques,

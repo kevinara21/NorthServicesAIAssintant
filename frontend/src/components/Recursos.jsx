@@ -210,11 +210,22 @@ export default function Recursos({ token, uid, esAdministrador }) {
     <p>Software autorizado y su manual técnico aparecen juntos en una sola ficha.</p>
     <label className="library-search"><FiSearch aria-hidden="true" /><input value={busqueda} onChange={(event) => setBusqueda(event.target.value)} placeholder="Buscar por nombre, versión o archivo…" /></label>
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 20, marginTop: 20 }}>
-      {recursosFiltrados.length === 0 ? <p>{busqueda ? 'No hay recursos que coincidan con la búsqueda.' : 'No hay recursos disponibles.'}</p> : recursosFiltrados.map((recurso) => <article key={recurso.id} style={{ background: 'var(--color-surface)', padding: 20, borderRadius: 8, border: '1px solid var(--color-border)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start' }}><h3 style={{ margin: 0 }}>{recurso.nombre}</h3><span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}><span>{recurso.software && <FiBox aria-label="Software" />} {recurso.manual && <FiBookOpen aria-label="Manual" />}</span><small>{recurso.version || 'Sin versión'}</small></span></div>
-        <p style={{ color: 'var(--color-text-soft)', marginTop: 8 }}>{recurso.descripcion || 'Sin descripción.'}</p>
-        <p style={{ color: 'var(--color-text-muted)', fontSize: 12, marginTop: 4 }}>Subido por: {recurso.propietarioNombre || recurso.propietarioEmail || 'No registrado'}</p>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+      {recursosFiltrados.length === 0 ? <p>{busqueda ? 'No hay recursos que coincidan con la búsqueda.' : 'No hay recursos disponibles.'}</p> : recursosFiltrados.map((recurso) => <article key={recurso.id} className="resource-card">
+        {/* Título a la izquierda; a la derecha una columna con los iconos y la
+            versión, alineada igual en todas las tarjetas. */}
+        <div className="resource-card__encabezado">
+          <h3 className="resource-card__titulo">{recurso.nombre}</h3>
+          <div className="resource-card__meta">
+            <span className="resource-card__tipos">
+              {recurso.software && <FiBox aria-label="Software" title="Incluye software" />}
+              {recurso.manual && <FiBookOpen aria-label="Manual" title="Incluye manual" />}
+            </span>
+            <span className="resource-card__version">{recurso.version ? `v${String(recurso.version).replace(/^v/i, '')}` : 'Sin versión'}</span>
+          </div>
+        </div>
+        <p className="resource-card__descripcion">{recurso.descripcion || 'Sin descripción.'}</p>
+        <p className="resource-card__autor">Subido por: {recurso.propietarioNombre || recurso.propietarioEmail || 'No registrado'}</p>
+        <div className="resource-card__acciones">
           {recurso.software && <button type="button" className="resource-icon-button primary" onClick={() => descargar(recurso, 'software')} aria-label="Descargar software" title="Descargar software"><FiBox aria-hidden="true" /></button>}
           {recurso.manual && <button type="button" className="resource-icon-button" onClick={() => descargar(recurso, 'manual')} aria-label="Descargar manual" title="Descargar manual"><FiBookOpen aria-hidden="true" /></button>}
           {puedeEliminar(recurso) && <button type="button" className="resource-icon-button" onClick={() => abrirVersiones(recurso)} aria-label="Editar y versiones" title="Editar y versiones"><FiLayers aria-hidden="true" /></button>}

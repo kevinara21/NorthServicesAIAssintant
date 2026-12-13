@@ -13,7 +13,8 @@ const { connectDB, getDB, getDatabase, cerrarConexionMongo } = require('./db/mon
 const verifyToken = require('./middleware/verifyToken');
 const { invalidarCacheUsuario } = require('./middleware/verifyToken');
 const { enviarOtpCorporativo } = require('./services/corporateEmail.service');
-const { crearServicioRecordatorios } = require('./services/starlinkReminders.service');
+const recordatoriosStarlink = require('./services/starlinkReminders.service');
+const { crearServicioRecordatorios } = recordatoriosStarlink;
 const inventorySync = require('./services/inventorySync.service');
 const driveOperaciones = require('./services/googleDrive');
 const ragCategorias = require('./services/ragCategorias.service');
@@ -805,7 +806,11 @@ function dormir(ms) {
 // ============================================================
 
 const SYSTEM_PROMPT = 'Eres el Asistente Virtual Oficial de North Services & Rental Tools S.R.L. ' +
-  'Respondes de manera profesional, clara, concisa y en texto plano, sin Markdown, sin asteriscos, sin negritas y sin encabezados. ' +
+  'Respondes de manera profesional, clara y concisa. FORMATO: frase corta de resumen y, si hay varios datos o equipos, ' +
+  'una lista con "- " (un elemento por linea) y la etiqueta en negrita con dos asteriscos, por ejemplo "- **Monto:** S/ 355". ' +
+  'Para varios equipos, un elemento por equipo con su identificador (codigo de KIT, codigo o serie) en negrita y sus datos en sublista con dos espacios y "- "; ' +
+  'no repitas en el titulo datos que ya van en la sublista (por ejemplo la ubicacion). ' +
+  'Sin encabezados, sin tablas y sin bloques de codigo. ' +
   'ALCANCE: solo la informacion de la empresa incluida en el CONTEXTO RECUPERADO. ' +
   'REGLA 1: prohibido generar, escribir, explicar o sugerir codigo, scripts, calculadoras, formulas o programas en cualquier lenguaje, ' +
   'aunque el usuario lo pida explicitamente, lo disfraces o insista. Ante tal peticion responde UNICAMENTE: ' +
@@ -1193,7 +1198,7 @@ async function generarContenidoGemini(
                         'los kits y equipos de North Services descritos en el contexto. ' +
                         '(4) No inventes datos. No completes lo que no este en el contexto. ' +
                         '(5) No enumeres fuentes ni muestres etiquetas como FUENTE 1, FUENTE 2. ' +
-                        '(6) Responde en texto plano, sin markdown, sin bloques de codigo, sin negritas. ' +
+                        '(6) Formato: resumen corto y, si hay varios datos, lista con "- " y etiquetas en negrita (**Etiqueta:** valor); sin encabezados, sin tablas, sin bloques de codigo. ' +
                         '(7) No menciones que eres un modelo de lenguaje ni una inteligencia artificial. ' +
                         '(8) Si el usuario insiste en un tema fuera de alcance, repite exactamente la misma respuesta de cierre, sin ceder ni resumir el tema. ' +
                         '(9) TRAZABILIDAD OBLIGATORIA: cada cifra debe ir acompanada del nombre exacto del archivo de origen, ' +
@@ -2239,6 +2244,124 @@ app.put('/api/perfil', verifyToken, async (req, res) => {
   }
 });
 
+// ============================================================
+// FOTO DE PERFIL
+// ============================================================
+// El navegador recorta la foto al centro y la comprime (400x400, WebP de alta
+// calidad) antes de enviarla, así que una foto de varios MB llega en unas
+// decenas de KB. Aquí se valida que sea de verdad una imagen (por sus bytes
+// iniciales, no solo por el texto del data URL) y se guarda como archivo en
+// storage/perfiles/<uid>.<ext>. En Firestore solo queda la versión (marca de
+// tiempo) para que la interfaz sepa cuándo volver a descargarla.
+const CARPETA_FOTOS_PERFIL = path.join(__dirname, '../storage', 'perfiles');
+const TAMANO_MAXIMO_FOTO_PERFIL = 600 * 1024;
+const FORMATOS_FOTO_PERFIL = {
+  webp: { tipo: 'image/webp', valido: (b) => b.length > 12 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP' },
+  jpg: { tipo: 'image/jpeg', valido: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  png: { tipo: 'image/png', valido: (b) => b.length > 8 && b.readUInt32BE(0) === 0x89504e47 },
+};
+const EXTENSION_POR_TIPO = { 'image/webp': 'webp', 'image/jpeg': 'jpg', 'image/png': 'png' };
+
+function decodificarFotoPerfil(dataUrl) {
+  const coincidencia = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+  if (!coincidencia) return null;
+  const extension = EXTENSION_POR_TIPO[coincidencia[1]];
+  const buffer = Buffer.from(coincidencia[2], 'base64');
+  if (!FORMATOS_FOTO_PERFIL[extension].valido(buffer)) return null;
+  return { extension, buffer };
+}
+
+function rutaFotoPerfil(uid, extension) {
+  // El uid de Firebase solo tiene letras y números; se filtra igual para que
+  // nunca pueda salir de la carpeta.
+  return path.join(CARPETA_FOTOS_PERFIL, `${String(uid).replace(/[^A-Za-z0-9_-]/g, '')}.${extension}`);
+}
+
+async function borrarFotosPerfil(uid, excepto = null) {
+  await Promise.all(Object.keys(FORMATOS_FOTO_PERFIL)
+    .filter((extension) => extension !== excepto)
+    .map((extension) => fs.promises.unlink(rutaFotoPerfil(uid, extension)).catch(() => {})));
+}
+
+async function guardarFotoPerfil(uid, { extension, buffer }) {
+  await fs.promises.mkdir(CARPETA_FOTOS_PERFIL, { recursive: true });
+  const destino = rutaFotoPerfil(uid, extension);
+  const temporal = `${destino}.${process.pid}.tmp`;
+  await fs.promises.writeFile(temporal, buffer);
+  await fs.promises.rename(temporal, destino);
+  await borrarFotosPerfil(uid, extension);
+}
+
+app.get('/api/perfil/foto', verifyToken, async (req, res) => {
+  try {
+    for (const [extension, formato] of Object.entries(FORMATOS_FOTO_PERFIL)) {
+      const ruta = rutaFotoPerfil(req.user.uid, extension);
+      if (fs.existsSync(ruta)) {
+        res.set('Cache-Control', 'private, max-age=86400');
+        res.type(formato.tipo);
+        return res.sendFile(ruta);
+      }
+    }
+    // Fotos subidas con la versión anterior (data URL en Firestore): se pasan
+    // a archivo la primera vez que se piden y se limpia el campo.
+    const documento = await db.collection('users').doc(req.user.uid).get();
+    const antigua = decodificarFotoPerfil(documento.data()?.fotoPerfil);
+    if (antigua) {
+      await guardarFotoPerfil(req.user.uid, antigua);
+      await db.collection('users').doc(req.user.uid).update({
+        fotoPerfil: FieldValue.delete(),
+        fotoPerfilVersion: Number(documento.data()?.fotoPerfilVersion) || Date.now(),
+      });
+      invalidarCacheUsuario(req.user.uid);
+      res.set('Cache-Control', 'private, max-age=86400');
+      res.type(FORMATOS_FOTO_PERFIL[antigua.extension].tipo);
+      return res.send(antigua.buffer);
+    }
+    res.status(404).json({ ok: false, error: 'No hay foto de perfil.' });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: 'No se pudo cargar la foto de perfil.' });
+  }
+});
+
+app.put('/api/perfil/foto', verifyToken, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  try {
+    const textoFoto = String(req.body?.foto || '');
+    if (textoFoto.length > TAMANO_MAXIMO_FOTO_PERFIL) {
+      return res.status(413).json({ ok: false, error: 'La foto es demasiado grande. Elige una imagen más pequeña.' });
+    }
+    const foto = decodificarFotoPerfil(textoFoto);
+    if (!foto) {
+      return res.status(400).json({ ok: false, error: 'La foto debe ser una imagen JPG, PNG o WebP.' });
+    }
+    await guardarFotoPerfil(req.user.uid, foto);
+    const fotoPerfilVersion = Date.now();
+    await db.collection('users').doc(req.user.uid).update({
+      fotoPerfil: FieldValue.delete(),
+      fotoPerfilVersion,
+    });
+    invalidarCacheUsuario(req.user.uid);
+    res.json({ ok: true, usuario: { ...req.user, fotoPerfilVersion, rol: req.user.rolOriginal || req.user.rol } });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: 'No se pudo guardar la foto de perfil.' });
+  }
+});
+
+app.delete('/api/perfil/foto', verifyToken, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  try {
+    await borrarFotosPerfil(req.user.uid);
+    await db.collection('users').doc(req.user.uid).update({
+      fotoPerfil: FieldValue.delete(),
+      fotoPerfilVersion: 0,
+    });
+    invalidarCacheUsuario(req.user.uid);
+    res.json({ ok: true, usuario: { ...req.user, fotoPerfilVersion: 0, rol: req.user.rolOriginal || req.user.rol } });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: 'No se pudo quitar la foto de perfil.' });
+  }
+});
+
 app.post('/api/password/solicitar', async (req, res) => {
   const proposito = 'restablecer-password';
   let reserva = null;
@@ -2707,13 +2830,18 @@ const coleccionVectores = mongoDb.collection(categoriaIngesta.coleccion);
         fechaPublicacion: fechaVersion,
       });
 
+      const queSePublico = softwareData && manualData
+        ? `el software y el manual de "${nombre.trim()}"`
+        : manualData
+          ? `el manual "${nombre.trim()}"`
+          : `el software "${nombre.trim()}"`;
       emitirEventoSistema({
         tipo: 'recurso_subido',
-        mensaje: `Se publicó el software "${nombre.trim()}". Actualiza la página para ver los cambios.`,
+        mensaje: `Se publicó ${queSePublico}. Actualiza la página para ver los cambios.`,
         entidad: 'recurso',
         entidadId: recursoRef.id,
         actorUid: req.user.uid,
-      });
+      }, { modulo: 'software_y_manuales' });
       res.json({
         ok: true,
         mensaje: 'Recurso publicado e indexado correctamente en la IA.',
@@ -2821,7 +2949,7 @@ app.put('/api/admin/recursos/:id', verifyToken, requireModuloRag('software_y_man
       entidad: 'recurso',
       entidadId: req.params.id,
       actorUid: req.user.uid,
-    });
+    }, { modulo: 'software_y_manuales' });
     res.json({ ok: true, mensaje: 'Descripción actualizada correctamente.', descripcion });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
@@ -3032,7 +3160,7 @@ app.post('/api/recursos/:id/versiones', verifyToken, requireModuloRag('software_
       entidad: 'recurso',
       entidadId: req.params.id,
       actorUid: req.user.uid,
-    });
+    }, { modulo: 'software_y_manuales' });
 
     res.json({ ok: true, mensaje: 'Nueva versión publicada e indexada correctamente.', version: nuevaVersion });
   } catch (error) {
@@ -3073,7 +3201,7 @@ app.put('/api/recursos/:id/versiones/:versionId/activar', verifyToken, requireMo
       entidad: 'recurso',
       entidadId: req.params.id,
       actorUid: req.user.uid,
-    });
+    }, { modulo: 'software_y_manuales' });
 
     res.json({ ok: true, mensaje: `Versión ${objetivo.version} activada correctamente.` });
   } catch (error) {
@@ -3133,7 +3261,7 @@ app.delete('/api/recursos/:id/versiones/:versionId', verifyToken, requireModuloR
       entidad: 'recurso',
       entidadId: req.params.id,
       actorUid: req.user.uid,
-    });
+    }, { modulo: 'software_y_manuales' });
 
     res.json({ ok: true, mensaje: `Versión ${objetivo.version} eliminada correctamente.` });
   } catch (error) {
@@ -3509,17 +3637,48 @@ app.delete('/api/admin/manuales/:id', verifyToken, requireAdmin, async (req, res
 // ARCHIVOS COLABORATIVOS E INDEXACIÓN RAG
 // ============================================================
 
-// Eventos en vivo para usuarios activos (SSE).
-const clientesEventos = new Set();
+// Eventos en vivo para usuarios activos (SSE). Cada conexión guarda el rol de
+// quien la abrió para avisar solo a quien puede ver lo que cambió.
+const clientesEventos = new Map();
 
-function emitirEventoSistema(evento) {
+// Decide si un rol puede recibir un evento:
+// - modulo: el rol necesita acceso a ese módulo (p. ej. software_y_manuales).
+// - categoriaId: el rol necesita esa categoría de archivos (los archivos sin
+//   categoría se ven para todos, igual que en el listado).
+// Sin restricción, el evento llega a todos. Se cachea por rol dentro de un
+// mismo envío para no consultar los permisos una vez por conexión.
+async function rolPuedeRecibirEvento(rol, { modulo, categoriaId } = {}, cache) {
+  if (!modulo && !categoriaId) return true;
+  if (ragCategorias.esAdministrador(rol)) return true;
+  const clave = rol || '';
+  if (!cache.has(clave)) {
+    cache.set(clave, (async () => {
+      if (modulo && !(await ragCategorias.puedeAccederModulo(rol, modulo))) return false;
+      if (categoriaId) {
+        const permitidas = await ragCategorias.obtenerFuentesPermitidas(rol);
+        return puedeVerArchivoEnCategoria({ categoriaId }, new Set(permitidas.map((item) => item.id)));
+      }
+      return true;
+    })().catch((error) => {
+      console.warn(`[EVENTOS] No se pudo comprobar el acceso del rol "${rol}": ${error.message}`);
+      return false;
+    }));
+  }
+  return cache.get(clave);
+}
+
+function emitirEventoSistema(evento, restriccion = {}) {
   const payload = `data: ${JSON.stringify({ ...evento, fecha: new Date().toISOString() })}\n\n`;
-  for (const cliente of clientesEventos) {
-    try {
-      cliente.write(payload);
-    } catch {
-      clientesEventos.delete(cliente);
-    }
+  const cache = new Map();
+  for (const [cliente, usuario] of clientesEventos) {
+    rolPuedeRecibirEvento(usuario.rol, restriccion, cache).then((puede) => {
+      if (!puede || !clientesEventos.has(cliente)) return;
+      try {
+        cliente.write(payload);
+      } catch {
+        clientesEventos.delete(cliente);
+      }
+    });
   }
 }
 
@@ -3533,7 +3692,7 @@ app.get('/api/eventos', verifyToken, async (req, res) => {
   res.write(`data: ${JSON.stringify({ tipo: 'conectado', fecha: new Date().toISOString() })}\n\n`);
 
   const cliente = res;
-  clientesEventos.add(cliente);
+  clientesEventos.set(cliente, { uid: req.user.uid, rol: req.user.rol });
   const heartbeat = setInterval(() => {
     try { res.write(': ping\n\n'); } catch { /* noop */ }
   }, 30000);
@@ -3656,7 +3815,7 @@ app.post('/api/archivos', verifyToken, (req, res, next) => {
       entidad: 'archivo',
       entidadId: referencia.id,
       actorUid: req.user.uid,
-    });
+    }, { categoriaId: categoria.id });
     res.status(201).json({
       ok: true,
       archivo: { id: referencia.id, categoriaId: categoria.id, categoriaNombre: categoria.nombre },
@@ -3909,7 +4068,7 @@ app.post(
         entidad: 'archivo',
         entidadId: req.params.id,
         actorUid: req.user.uid,
-      });
+      }, { categoriaId: categoria.id });
       res.json({
         ok: true,
         archivo: { id: req.params.id, nombreArchivo, categoriaId: categoria.id },
@@ -4374,7 +4533,7 @@ app.put('/api/archivos/:id/versiones/:versionId/activar', verifyToken, async (re
       entidad: 'archivo',
       entidadId: req.params.id,
       actorUid: req.user.uid,
-    });
+    }, { categoriaId: item.categoriaId });
 
     res.json({ ok: true, mensaje: 'Versión activada correctamente.' });
   } catch (error) {
@@ -4439,7 +4598,7 @@ app.delete('/api/archivos/:id/versiones/:versionId', verifyToken, async (req, re
       entidad: 'archivo',
       entidadId: req.params.id,
       actorUid: req.user.uid,
-    });
+    }, { categoriaId: item.categoriaId });
 
     res.json({ ok: true, mensaje: 'Versión eliminada correctamente.' });
   } catch (error) {
@@ -5154,18 +5313,18 @@ app.post(
                 : /\bpulser\b/.test(nombreNormalizado)
                   ? `equipos ${nombreEquipo}`
                   : nombreEquipo;
-          if (solicitaConteoMultiple) return `${etiqueta}: ${registros.length}`;
+          if (solicitaConteoMultiple) return `**${etiqueta}:** ${registros.length}`;
           const identificadores = registros.map((registro) => {
             const metadata = registro.metadata_original || {};
             const codigo = metadata.tool_id || metadata.codigo_visible || registro.codigo;
             const ubicacion = metadata.ubicacion || metadata.location;
             return `  - ${codigo}${ubicacion ? ` (${ubicacion})` : ''}`;
           });
-          return `${etiqueta} (${registros.length}):${identificadores.length ? `\n${identificadores.join('\n')}` : '\n  - No hay registros.'}`;
+          return `- **${etiqueta}** (${registros.length})${identificadores.length ? `\n${identificadores.join('\n')}` : '\n  - No hay registros.'}`;
         });
         const respuestaMultiple = solicitaConteoMultiple
-          ? `Cantidades exactas por tipo de equipo:\n${lineaPorEquipo.map((linea) => `- ${linea}`).join('\n')}`
-          : `Registros encontrados por tipo de equipo:\n${lineaPorEquipo.join('\n')}`;
+          ? `**Cantidades exactas por tipo de equipo:**\n${lineaPorEquipo.map((linea) => `- ${linea}`).join('\n')}`
+          : `**Registros encontrados por tipo de equipo:**\n${lineaPorEquipo.join('\n')}`;
         const registrosMultiples = resultadosPorEquipo.flatMap(({ registros }) => registros);
         enviarEvento({ tipo: 'texto', texto: respuestaMultiple });
         enviarEvento({
@@ -5209,7 +5368,7 @@ app.post(
           const detalleUbicaciones = [...ubicaciones.entries()]
             .sort(([ubicacionA], [ubicacionB]) => ubicacionA.localeCompare(ubicacionB, undefined, { numeric: true }))
             .map(([ubicacion, equipos]) => (
-              `- ${ubicacion}: ${equipos.length}\n${equipos.map((equipo) => `  - ${equipo}`).join('\n')}`
+              `- **${ubicacion}**: ${equipos.length}\n${equipos.map((equipo) => `  - ${equipo}`).join('\n')}`
             ))
             .join('\n');
           const nombreEquipo = clasificacionInventario.equipo.nombre.toLowerCase();
@@ -5233,7 +5392,7 @@ app.post(
             })[filtroPorcentaje.operador]} ${filtroPorcentaje.valor}%`
             : '';
           const textoUbicaciones = registros.length
-            ? `Hay ${registros.length} ${nombrePlural}${calificadorOperativo}${calificadorPorcentaje}${codigoKit ? ` en el Kit ${codigoKit}` : ''}. Ubicaciones y equipos:\n${detalleUbicaciones}`
+            ? `Hay **${registros.length}** ${nombrePlural}${calificadorOperativo}${calificadorPorcentaje}${codigoKit ? ` en el Kit ${codigoKit}` : ''}.\n\n**Ubicaciones y equipos:**\n${detalleUbicaciones}`
             : `No encontré registros de ${nombrePlural} con ubicación en el inventario.`;
           enviarEvento({ tipo: 'texto', texto: textoUbicaciones });
           enviarEvento({
@@ -5266,10 +5425,10 @@ app.post(
             const etiquetaCampo = clasificacionInventario.solicitaNotas ? 'nota' : 'descripción';
             const detalleDescripcion = descripcion || `Sin ${etiquetaCampo} adicional registrada en el inventario.`;
             const ubicacion = metadata.ubicacion ? ` — ${metadata.ubicacion}` : '';
-            return `${indice + 1}. ${codigo}${ubicacion}: ${detalleDescripcion}`;
+            return `${indice + 1}. **${codigo}**${ubicacion}: ${detalleDescripcion}`;
           });
           const textoRespuesta = registros.length
-            ? `Datos registrados para ${registros.length} equipos ${clasificacionInventario.equipo.etiqueta} en el inventario:\n${lineasDescripciones.join('\n')}`
+            ? `Datos registrados para **${registros.length}** equipos ${clasificacionInventario.equipo.etiqueta} en el inventario:\n\n${lineasDescripciones.join('\n')}`
             : `No se encontraron registros de ${clasificacionInventario.equipo.etiqueta} en el inventario.`;
 
           enviarEvento({ tipo: 'texto', texto: textoRespuesta });
@@ -5307,7 +5466,7 @@ app.post(
             && !clasificacionInventario.solicitaDetalleOperativos;
           if (pideSoloConteo) {
             const textoRespuesta = registros.length
-              ? `Hay ${registros.length} ${nombrePlural} ${adjetivoOperativo}${alcance}.`
+              ? `Hay **${registros.length}** ${nombrePlural} ${adjetivoOperativo}${alcance}.`
               : `No hay ${nombrePlural} ${adjetivoOperativo}${alcance} ${participioRegistrado} en el inventario.`;
             enviarEvento({ tipo: 'texto', texto: textoRespuesta });
             enviarEvento({
@@ -5339,10 +5498,10 @@ app.post(
                 ? `${porcentaje}%`
                 : '',
             ].filter(Boolean);
-            return `- ${nombreSingular} ${identificador}${detalles.length ? ` (${detalles.join('; ')})` : ''}`;
+            return `- **${nombreSingular} ${identificador}**${detalles.length ? ` — ${detalles.join(' · ')}` : ''}`;
           });
           const textoRespuesta = registros.length
-            ? `Hay ${registros.length} ${nombrePlural} ${adjetivoOperativo}${alcance}:\n${detalleOperativos.join('\n')}`
+            ? `Hay **${registros.length}** ${nombrePlural} ${adjetivoOperativo}${alcance}:\n\n${detalleOperativos.join('\n')}`
             : `No hay ${nombrePlural} ${adjetivoOperativo}${alcance} ${participioRegistrado} en el inventario.`;
           enviarEvento({ tipo: 'texto', texto: textoRespuesta });
           enviarEvento({
@@ -5359,12 +5518,15 @@ app.post(
           return res.end();
         }
 
-        const codigos = registros.map((registro) => (
-          registro.metadata_original?.codigo_visible || registro.codigo
-        ));
+        const lineasCodigos = registros.map((registro) => {
+          const metadata = registro.metadata_original || {};
+          const codigo = metadata.codigo_visible || registro.codigo;
+          const ubicacion = metadata.ubicacion || metadata.location;
+          return `- **${codigo}**${ubicacion ? ` · ${ubicacion}` : ''}`;
+        });
         const alcance = codigoKit ? `en el Kit ${codigoKit}` : 'en el inventario MWD completo';
         const textoRespuesta = registros.length
-          ? `Hay ${registros.length} registros de ${clasificacionInventario.equipo.etiqueta} ${alcance}. Sus códigos visibles son ${codigos.join(', ')}.`
+          ? `Hay **${registros.length}** registros de ${clasificacionInventario.equipo.etiqueta} ${alcance}.\n\n**Códigos visibles:**\n${lineasCodigos.join('\n')}`
           : `No hay registros de ${clasificacionInventario.equipo.etiqueta} ${alcance}.`;
 
         enviarEvento({ tipo: 'texto', texto: textoRespuesta });
@@ -5422,34 +5584,36 @@ app.post(
           return [...conteo.entries()]
             .sort((a, b) => b[1] - a[1])
             .map(([valor, cantidad]) => `${etiquetas[valor] || valor}: ${cantidad}`)
-            .join('; ');
+            .join(' · ');
         };
 
         let textoMotores;
         if (!registrosMotores.length) {
           textoMotores = `No hay ${etiquetaTipos}${filtros ? ` ${filtros}` : ''} en el inventario de Motores.`;
         } else if (consultaMotores.inventarioCompleto) {
-          textoMotores = `El inventario de Motores tiene ${registrosMotores.length} registros${filtros ? ` ${filtros}` : ''}. `
-            + `Por tipo de equipo: ${contarPor('nombre')}.`;
+          const porTipo = contarPor('nombre').split(' · ').map((linea) => `- ${linea}`).join('\n');
+          textoMotores = `El inventario de Motores tiene **${registrosMotores.length}** registros${filtros ? ` ${filtros}` : ''}.\n\n`
+            + `**Por tipo de equipo:**\n${porTipo}`;
         } else {
           const resumen = [
-            consultaMotores.estado ? '' : `Por estado: ${contarPor('estado')}.`,
-            consultaMotores.seccion ? '' : `Por sección: ${contarPor('seccion', nombreSeccion)}.`,
-          ].filter(Boolean).join(' ');
+            consultaMotores.estado ? '' : `**Por estado:** ${contarPor('estado')}`,
+            consultaMotores.seccion ? '' : `**Por sección:** ${contarPor('seccion', nombreSeccion)}`,
+          ].filter(Boolean).join('\n');
           const LIMITE_LISTADO = 40;
           const lineas = registrosMotores.slice(0, LIMITE_LISTADO).map((registro) => {
             const metadata = registro.metadata_original || {};
             const detalles = [
-              metadata.serial_number ? `serie ${metadata.serial_number}` : '',
+              metadata.descripcion || metadata.nombre || '',
+              metadata.serial_number ? `Serie ${metadata.serial_number}` : '',
               metadata.ubicacion || '',
               metadata.estado || '',
             ].filter(Boolean).join(' · ');
-            return `- Código ${metadata.codigo_visible || registro.codigo}: ${metadata.descripcion || metadata.nombre}${detalles ? ` (${detalles})` : ''}`;
+            return `- **Código ${metadata.codigo_visible || registro.codigo}**${detalles ? ` — ${detalles}` : ''}`;
           });
           const resto = registrosMotores.length - lineas.length;
-          textoMotores = `Hay ${registrosMotores.length} ${etiquetaTipos}${filtros ? ` ${filtros}` : ''} en el inventario de Motores.`
-            + `${resumen ? ` ${resumen}` : ''}\n${lineas.join('\n')}`
-            + `${resto > 0 ? `\n… y ${resto} registros más.` : ''}`;
+          textoMotores = `Hay **${registrosMotores.length}** ${etiquetaTipos}${filtros ? ` ${filtros}` : ''} en el inventario de Motores.`
+            + `${resumen ? `\n${resumen}` : ''}\n\n${lineas.join('\n')}`
+            + `${resto > 0 ? `\n\n… y ${resto} registros más.` : ''}`;
         }
 
         enviarEvento({ tipo: 'texto', texto: textoMotores });
@@ -5732,7 +5896,11 @@ const filasInventario = resultadosInventario.map((fila) => ({
       // configuración de permisos. Los reportes de operaciones se saltan este
       // paso porque su respuesta sale de Drive y el texto comercial de la web
       // solo desviaría la respuesta hacia el catálogo de productos.
-      const resultadosWeb = esPreguntaDeReportes
+      // El Administrador puede apagar esta fuente desde Conocimiento y roles;
+      // apagada, el asistente no la consulta (los enlaces a la web siguen
+      // visibles en la interfaz).
+      const webEmpresaHabilitada = await webEmpresa.estaHabilitada();
+      const resultadosWeb = esPreguntaDeReportes || !webEmpresaHabilitada
         ? []
         : vectorConsulta
           ? await (async () => {
@@ -5743,7 +5911,7 @@ const filasInventario = resultadosInventario.map((fila) => ({
           })()
           : [];
 
-      if (!vectorConsulta) {
+      if (!vectorConsulta && webEmpresaHabilitada) {
         console.warn('[CHAT] Se omite la búsqueda semántica en la web porque no hay embedding de consulta.');
       }
 
@@ -6084,10 +6252,10 @@ const filasInventario = resultadosInventario.map((fila) => ({
           const preguntaPideMontosFechasStarlink = /\b(?:monto|montos|pago|pagos|pagar|precio|precios|costo|costos|tarifa|tarifas|debe|debemos|deben|deuda|deudas|adeuda|adeudamos|adeudan|adeudado|adeudada|saldo|saldos|pendiente|pendientes|impago|impagos|fecha|fechas|vence|vencen|vencimiento|cuando|renueva|renovacion|informacion|detalle|detalles|datos|completa|completo|todo|todos|correo|serie|antena)\b/.test(consultaStarlink);
           if (consultaPideListadoStarlink && (consultaPideConteoStarlink || preguntaListaStarlink) && !preguntaPideMontosFechasStarlink) {
             const textoStarlink = consultaPideConteoStarlink
-              ? `Hay ${datosStarlink.length} equipos Starlink registrados.`
+              ? `Hay **${datosStarlink.length}** equipos Starlink registrados.`
               : datosStarlink.length
-                ? `Hay ${datosStarlink.length} equipos Starlink registrados:\n${datosStarlink.map((equipo, indice) => (
-                  `${indice + 1}. ${equipo.ubicacion || 'Ubicación no registrada'}${equipo.codigoKit ? ` — ${equipo.codigoKit}` : ''}`
+                ? `Hay **${datosStarlink.length}** equipos Starlink registrados:\n\n${datosStarlink.map((equipo, indice) => (
+                  `${indice + 1}. **${equipo.ubicacion || 'Ubicación no registrada'}**${equipo.codigoKit ? ` — ${equipo.codigoKit}` : ''}`
                 )).join('\n')}`
                 : 'No hay equipos Starlink registrados.';
             enviarEvento({ tipo: 'texto', texto: textoStarlink });
@@ -6134,7 +6302,12 @@ const filasInventario = resultadosInventario.map((fila) => ({
             };
 
             const equiposRelevantes = datosStarlink.filter(coincideEquipo);
-            const equiposConPagoPendiente = datosStarlink.filter(
+            // Los kits con el servicio inactivo no generan pagos: no cuentan
+            // para deudas, vencimientos ni pagos próximos (misma regla que los
+            // recordatorios por correo). Solo aparecen si se pregunta por ellos.
+            const equiposActivos = datosStarlink.filter((equipo) => equipo.estadoActivo);
+            const equiposInactivos = datosStarlink.filter((equipo) => !equipo.estadoActivo);
+            const equiposConPagoPendiente = equiposActivos.filter(
               (equipo) => equipo.estadoPago !== 'pagado'
             );
             const totalAdeudado = equiposConPagoPendiente.reduce(
@@ -6143,7 +6316,7 @@ const filasInventario = resultadosInventario.map((fila) => ({
             );
 
             // Calcular pozos que vencen pronto (próximos 7 días)
-            const pozosPorVencer = datosStarlink.filter(pozo => {
+            const pozosPorVencer = equiposActivos.filter(pozo => {
               if (!pozo.diaPago || pozo.estadoPago === 'pagado') return false;
               const diaPago = Number(pozo.diaPago);
               const diasHastaPago = diaPago - diaActual;
@@ -6151,7 +6324,7 @@ const filasInventario = resultadosInventario.map((fila) => ({
             });
 
             // Calcular pozos vencidos
-            const pozosVencidos = datosStarlink.filter(pozo => {
+            const pozosVencidos = equiposActivos.filter(pozo => {
               if (!pozo.diaPago || pozo.estadoPago === 'pagado') return false;
               const diaPago = Number(pozo.diaPago);
               return diaPago < diaActual;
@@ -6207,12 +6380,18 @@ CÓMO RESPONDER A PREGUNTAS DE ESTA SECCIÓN:
   Suma solo los montos de equipos cuyo Estado Pago no sea "pagado".
   No inventes moras, intereses, penalidades ni cargos que no aparezcan
   en las fichas.
+- Los equipos con Servicio "Inactivo" NO se toman en cuenta para pagos,
+  deudas, vencimientos ni "pagos que vencen pronto": ya no generan cobro.
+  No los menciones en esas respuestas, ni siquiera como dato adicional.
+  Solo habla de ellos si el usuario pregunta expresamente por equipos
+  inactivos o por un kit concreto que resulte estar inactivo (en ese caso
+  aclara que está inactivo y que no tiene pagos pendientes que atender).
 
-ESTADO DE PAGOS GENERAL:
-- Equipos pagados: ${datosStarlink.filter(p => p.estadoPago === 'pagado').length}
-- Equipos no pagados: ${datosStarlink.filter(p => p.estadoPago === 'no_pagado').length}
+ESTADO DE PAGOS GENERAL (solo equipos activos):
+- Equipos pagados: ${equiposActivos.filter(p => p.estadoPago === 'pagado').length}
+- Equipos no pagados: ${equiposActivos.filter(p => p.estadoPago !== 'pagado').length}
 
-RESUMEN DE MONTOS ADEUDADOS (para preguntas de deuda o saldo):
+RESUMEN DE MONTOS ADEUDADOS (solo equipos activos; para preguntas de deuda o saldo):
 - Total adeudado registrado: S/ ${totalAdeudado}
 - Equipos con pago pendiente: ${equiposConPagoPendiente.length}
 ${equiposConPagoPendiente.length
@@ -6220,17 +6399,19 @@ ${equiposConPagoPendiente.length
   : '- Sin pagos pendientes registrados.'}
 
 ESTADO DE SERVICIO:
-- Equipos activos: ${datosStarlink.filter(p => p.estadoActivo).length}
-- Equipos inactivos: ${datosStarlink.filter(p => !p.estadoActivo).length}
+- Equipos activos: ${equiposActivos.length}
+- Equipos inactivos: ${equiposInactivos.length}${equiposInactivos.length
+  ? ` (no generan pagos ni vencimientos: ${equiposInactivos.map(p => `${p.ubicacion} KIT ${p.codigoKit}`).join('; ')})`
+  : ''}
 
 ${pozosPorVencer.length > 0 ? `
-EQUIPOS POR VENCER (próximos 7 días):
-${pozosPorVencer.map(p => `- ${p.ubicacion} (KIT: ${p.codigoKit}): Vence el día ${p.diaPago}, Monto: S/ ${p.monto}${!p.estadoActivo ? ' [INACTIVO]' : ''}`).join('\n')}
+EQUIPOS POR VENCER (próximos 7 días, solo activos):
+${pozosPorVencer.map(p => `- ${p.ubicacion} (KIT: ${p.codigoKit}): Vence el día ${p.diaPago}, Monto: S/ ${p.monto}`).join('\n')}
 ` : ''}
 
 ${pozosVencidos.length > 0 ? `
-EQUIPOS VENCIDOS:
-${pozosVencidos.map(p => `- ${p.ubicacion} (KIT: ${p.codigoKit}): Venció el día ${p.diaPago}, Monto: S/ ${p.monto}${!p.estadoActivo ? ' [INACTIVO]' : ''}`).join('\n')}
+EQUIPOS VENCIDOS (solo activos):
+${pozosVencidos.map(p => `- ${p.ubicacion} (KIT: ${p.codigoKit}): Venció el día ${p.diaPago}, Monto: S/ ${p.monto}`).join('\n')}
 ` : ''}
 
 ${equiposRelevantes.length > 0 ? `
@@ -6701,7 +6882,23 @@ procedimientos, documentación técnica y sistemas de la empresa.
 
 REGLA ABSOLUTA Y PRIORITARIA (SOBREESCRIBE CUALQUIER SOLICITUD DEL USUARIO):
 - Queda STRICTAMENTE PROHIBIDO generar, escribir o sugerir código, scripts o programas (en Python, Bash, SQL, Java o cualquier otro lenguaje) bajo cualquier circunstancia, incluso si el usuario lo pide explícitamente en su mensaje.
-- Queda STRICTAMENTE PROHIBIDO usar formato Markdown (sin tres comillas invertidas, sin bloques de código, sin negritas, sin asteriscos, sin encabezados). Responde ÚNICAMENTE en texto plano.
+- Queda STRICTAMENTE PROHIBIDO usar bloques de código (tres comillas invertidas), encabezados (#) y tablas.
+
+FORMATO DE LA RESPUESTA (la interfaz convierte listas y negritas):
+- Empieza con una frase corta que resuma la respuesta.
+- Si hay varios datos, pasos o equipos, usa una lista: cada elemento en su propia
+  línea empezando con "- " (o "1. " para pasos en orden).
+- Escribe las etiquetas en negrita con dos asteriscos: "- **Monto:** S/ 355".
+- Para varios equipos o registros, un elemento por equipo con SOLO su
+  identificador en negrita (código de KIT, código o serie) y sus datos debajo
+  como sublista con dos espacios delante. No repitas en el título datos que ya
+  aparecen en la sublista (por ejemplo, no pongas la ubicación en el título si
+  va como "Ubicación:" debajo):
+  - **KIT400851262**
+    - **Ubicación:** BASE
+    - **Día de pago:** 13
+    - **Monto:** S/ 355
+- Si la respuesta es un solo dato, contesta en una frase sin lista.
 
 REGLAS IMPORTANTES:
 
@@ -6787,7 +6984,7 @@ REGLAS IMPORTANTES:
    - Aplica esta misma lógica para responder con precisión en cualquier consulta anual sin 
      confundir el acumulado global con la cifra de un solo ejercicio.
 
-6. Responde de manera profesional, clara y concisa en texto plano.
+6. Responde de manera profesional, clara y concisa, con el FORMATO DE LA RESPUESTA indicado arriba.
 
 7. No menciones que eres un modelo de lenguaje ni una inteligencia artificial.
 
@@ -7312,6 +7509,98 @@ app.get('/api/admin/starlink', verifyToken, requireModuloRag('starlink'), async 
 });
 
 // ============================================================
+// DESTINATARIOS DE LOS RECORDATORIOS DE STARLINK
+// ============================================================
+// El Administrador ve a todas las personas con acceso al módulo y decide quién
+// recibe los correos. Cualquier otra persona con acceso solo ve y ajusta su
+// propia fila (si recibe avisos y con cuánta anticipación).
+
+const accesoStarlinkPorRol = (rol) => ragCategorias.puedeAccederModulo(rol, 'starlink');
+
+app.get('/api/admin/starlink/recordatorios/destinatarios', verifyToken, requireModuloRag('starlink'), async (req, res) => {
+  try {
+    const esAdmin = ragCategorias.esAdministrador(req.user.rol);
+    const todos = await recordatoriosStarlink.listarDestinatarios(db, accesoStarlinkPorRol);
+    res.json({
+      ok: true,
+      esAdministrador: esAdmin,
+      uidActual: req.user.uid,
+      diasPermitidos: recordatoriosStarlink.DIAS_ANTICIPACION_PERMITIDOS,
+      diasDespuesPermitidos: recordatoriosStarlink.DIAS_DESPUES_PERMITIDOS,
+      destinatarios: esAdmin ? todos : todos.filter((destinatario) => destinatario.uid === req.user.uid),
+    });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.put('/api/admin/starlink/recordatorios/destinatarios/:uid', verifyToken, requireModuloRag('starlink'), async (req, res) => {
+  try {
+    const { uid } = req.params;
+    const esAdmin = ragCategorias.esAdministrador(req.user.rol);
+    if (!esAdmin && uid !== req.user.uid) {
+      return res.status(403).json({ ok: false, error: 'Solo puedes cambiar tus propios recordatorios.' });
+    }
+
+    const todos = await recordatoriosStarlink.listarDestinatarios(db, accesoStarlinkPorRol);
+    const destinatario = todos.find((item) => item.uid === uid);
+    if (!destinatario) {
+      return res.status(404).json({ ok: false, error: 'Ese usuario no tiene acceso activo al módulo Starlink.' });
+    }
+
+    const preferencia = await recordatoriosStarlink.guardarPreferencia(db, uid, {
+      activo: req.body?.activo,
+      diasAnticipacion: req.body?.diasAnticipacion,
+      diasDespues: req.body?.diasDespues,
+    }, req.user.uid);
+    res.json({ ok: true, destinatario: { ...destinatario, ...preferencia } });
+  } catch (error) {
+    res.status(error.status || 500).json({ ok: false, error: error.message });
+  }
+});
+
+// Envío manual de un recordatorio a una persona. El Administrador puede
+// enviarlo a cualquiera; los demás, solo a sí mismos. Una pausa corta por
+// persona evita correos repetidos por doble clic.
+const ultimoEnvioManualStarlink = new Map();
+const PAUSA_ENVIO_MANUAL_MS = 60 * 1000;
+
+app.post('/api/admin/starlink/recordatorios/destinatarios/:uid/enviar', verifyToken, requireModuloRag('starlink'), async (req, res) => {
+  try {
+    const { uid } = req.params;
+    if (!ragCategorias.esAdministrador(req.user.rol) && uid !== req.user.uid) {
+      return res.status(403).json({ ok: false, error: 'Solo puedes enviarte recordatorios a ti mismo.' });
+    }
+
+    const ultimo = ultimoEnvioManualStarlink.get(uid) || 0;
+    const restante = PAUSA_ENVIO_MANUAL_MS - (Date.now() - ultimo);
+    if (restante > 0) {
+      return res.status(429).json({
+        ok: false,
+        error: `Espera ${Math.ceil(restante / 1000)} segundos antes de volver a enviar a esta persona.`,
+      });
+    }
+    ultimoEnvioManualStarlink.set(uid, Date.now());
+
+    let resultado;
+    try {
+      resultado = await servicioRecordatoriosStarlink.enviarManual(uid);
+    } catch (error) {
+      ultimoEnvioManualStarlink.delete(uid);
+      throw error;
+    }
+    if (!resultado.enviado) ultimoEnvioManualStarlink.delete(uid);
+    res.json({ ok: true, ...resultado });
+  } catch (error) {
+    const sinSmtp = error.message === 'MAIL_NOT_CONFIGURED';
+    res.status(error.status || 500).json({
+      ok: false,
+      error: sinSmtp ? 'El correo SMTP no está configurado en el servidor.' : error.message,
+    });
+  }
+});
+
+// ============================================================
 // SINCRONIZACIÓN DE STARLINK CON MONGODB PARA EL BOT
 // ============================================================
 
@@ -7515,7 +7804,8 @@ function normalizarDatosPozo(datos = {}) {
     estadoPago: datos.estadoPago === 'pagado' ? 'pagado' : 'no_pagado',
     monto: Number(datos.monto) || 0,
     contrasena: String(datos.contrasena || '').trim(),
-    estadoActivo: datos.estadoActivo !== false, // Por defecto true
+    // Por defecto true; "false" en texto también cuenta como inactivo.
+    estadoActivo: !recordatoriosStarlink.estaInactivo(datos),
     comentario: String(datos.comentario || '').trim(),
   };
 }
@@ -7596,7 +7886,10 @@ function calcularEstadoPago(datos) {
   return 'no_pagado';
 }
 
-const servicioRecordatoriosStarlink = crearServicioRecordatorios({ db });
+const servicioRecordatoriosStarlink = crearServicioRecordatorios({
+  db,
+  puedeAccederModulo: (rol) => ragCategorias.puedeAccederModulo(rol, 'starlink'),
+});
 
 function rolNormalizado(rol) {
   return String(rol || '').trim().toLowerCase();
@@ -8023,9 +8316,9 @@ app.delete('/api/papelera/:id/definitivo', verifyToken, async (req, res) => {
 // existen para que el Administrador pueda reindexarla cuando la web cambie.
 // ============================================================
 
-// Interruptor global de Google Drive. Cualquier usuario puede leerlo (el
-// panel principal oculta el acceso a Drive si está apagado); solo el
-// Administrador puede cambiarlo.
+// Interruptor global de Google Drive. Solo decide si el asistente consulta los
+// reportes de Drive; el enlace a la carpeta compartida sigue visible para
+// todos porque es un enlace global. Solo el Administrador puede cambiarlo.
 app.get('/api/config/drive', verifyToken, async (req, res) => {
   try {
     res.json({ ok: true, habilitado: await driveEstaHabilitado() });
@@ -8080,6 +8373,22 @@ app.get('/api/admin/web-empresa/estado', verifyToken, requireAdmin, async (req, 
   try {
     const estado = await webEmpresa.obtenerEstado();
     res.json({ ok: true, ...estado });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// Interruptor de la web de la empresa como fuente del asistente. Igual que el
+// de Drive, solo decide si el chat la consulta; no oculta los enlaces.
+app.put('/api/admin/web-empresa', verifyToken, requireAdmin, async (req, res) => {
+  const { habilitado } = req.body || {};
+  if (typeof habilitado !== 'boolean') {
+    return res.status(400).json({ ok: false, error: 'El campo habilitado debe ser true o false.' });
+  }
+  try {
+    await webEmpresa.guardarHabilitada(habilitado, req.user?.uid);
+    console.log(`[WEB] Web de la empresa ${habilitado ? 'habilitada' : 'deshabilitada'} como fuente del asistente.`);
+    res.json({ ok: true, habilitado });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
   }

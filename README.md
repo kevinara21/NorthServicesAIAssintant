@@ -19,6 +19,7 @@ servicios externos que se habilitan mediante configuración.
 - [Documentos, indexación y papelera](#documentos-indexación-y-papelera)
 - [Recursos y control de versiones](#recursos-y-control-de-versiones)
 - [Inventarios MWD y Motores en cPanel](#inventarios-mwd-y-motores-en-cpanel)
+- [Página web institucional](#página-web-institucional)
 - [Google Drive compartido](#google-drive-compartido)
 - [Usuarios, roles y permisos](#usuarios-roles-y-permisos)
 - [Contraseñas, verificación y mensajes](#contraseñas-verificación-y-mensajes)
@@ -34,11 +35,11 @@ servicios externos que se habilitan mediante configuración.
 
 | Área | Qué incluye | Quién lo usa |
 |---|---|---|
-| Asistente | Chat con respuestas en streaming, fuentes consultadas, voz y avisos de servicios externos | Usuarios autenticados con acceso al chat |
+| Asistente | Chat con respuestas en streaming y formato de listas, fuentes consultadas, voz, avisos periódicos de ayuda y avisos de servicios externos | Usuarios autenticados con acceso al chat |
 | Archivos | Biblioteca de PDFs por categoría, búsqueda, selección múltiple, borradores, papelera y versiones | Usuarios según rol y categoría |
 | Recursos | Catálogo de software y manuales con descargas, versiones y edición administrativa | Usuarios con permiso al módulo; publicación solo administradores |
 | Monitoreo | Enlaces a pozos activos para consulta operativa | Usuarios autenticados |
-| Starlink | Administración de servicios, facturación, correo y sincronización automática al conocimiento de IA | Administración; consulta restringida por permiso |
+| Starlink | Administración de servicios, facturación, recordatorios de pago por correo y sincronización automática al conocimiento de IA | Administración; consulta restringida por permiso |
 | Inventarios | Sincronización desde cPanel y consulta desde el asistente de los inventarios MWD/LWD y Motores | Administración para sincronizar; consulta por chat |
 | Información | Página informativa del sistema: propósito, capacidades, desarrollador y contacto | Todos los usuarios autenticados |
 | Administración | Usuarios, roles, permisos, categorías, sincronizaciones, web institucional y borradores | Administradores |
@@ -118,6 +119,33 @@ disponibles.
 El modelo de chat y el proveedor pueden configurarse por entorno. Si la
 respuesta proviene de un servicio externo o alternativo, la interfaz lo indica
 en el mensaje.
+
+### Formato de las respuestas
+
+- Las respuestas se piden con un resumen breve y, cuando hay varios elementos,
+  como listas (`- ` o numeradas) con etiquetas en negrita (`**Ubicación:** BASE`)
+  y sublistas sangradas. El título de cada elemento es solo su identificador
+  (por ejemplo, el número de kit), sin repetir los campos que van debajo. No se
+  usan encabezados, tablas ni bloques de código.
+- Las respuestas rápidas del inventario (motores, MWD, baterías, ubicaciones,
+  Starlink) también se devuelven como listas con resumen por estado o sección.
+- El chat interpreta ese formato (listas, sublistas y negrita) y lo mantiene
+  durante la lectura en voz alta: la palabra que se está leyendo se resalta
+  dentro de la respuesta formateada. La descarga en TXT quita las marcas.
+- En las consultas de pagos de Starlink, los kits **inactivos** no se cuentan
+  en pagos pendientes, vencimientos ni totales, salvo que la pregunta los pida.
+
+### Interfaz del chat
+
+- La barra superior del panel agrupa voz, un botón **Configuración** y el
+  botón **Chat** para descargar la conversación. En móvil se muestra en una
+  sola fila y el menú de configuración se ajusta al ancho del panel.
+- **Avisos de ayuda**: con el chat cerrado, aparece cada 4 minutos (el primero
+  a los 45 segundos y hasta 5 por sesión) una burbuja sobre el botón **IA** que
+  recuerda lo que puede hacer el asistente: software, manuales e inventario.
+  No sale mientras el usuario escribe ni con la pestaña oculta. Se puede cerrar,
+  apagar con **No mostrar más** o desde **Configuración → Avisos de ayuda**; la
+  preferencia se guarda en el navegador por usuario.
 
 ## Documentos, indexación y papelera
 
@@ -212,6 +240,22 @@ La interfaz ofrece además enlaces para abrir los sistemas operativos originales
 de Inventario MWD/LWD e Inventario Motors. La aplicación no cambia registros en
 esos sistemas ni reemplaza sus pantallas.
 
+## Página web institucional
+
+El backend rastrea `https://northservices.com.pe/`, divide su texto en
+fragmentos con embeddings y los guarda en MongoDB. Desde **Conocimiento y
+permisos por rol** el Administrador puede:
+
+- **Actualizar página**: vuelve a leer la web en segundo plano; el panel muestra
+  la fecha de la última actualización.
+- **Habilitar o deshabilitar** la página web como fuente del asistente para
+  todos los usuarios. Deshabilitada, el chat no la consulta; los enlaces a la
+  página oficial y a los inventarios siguen visibles.
+
+El estado (interruptor y última actualización) se guarda en MongoDB, en
+`configuracion_sistema` → `web_empresa`. Ya no se usa la colección de Firestore
+`estado_web_empresa`.
+
 ## Google Drive compartido
 
 La integración de Drive se ejecuta desde el backend con acceso de solo lectura
@@ -226,6 +270,12 @@ de error al extraer PDF, puede usar texto de respaldo si está disponible. Drive
 es una fuente separada del repositorio documental MongoDB: subir un PDF a
 **Archivos** no lo sube a Drive, y Drive no se utiliza como destino de escritura
 de la aplicación.
+
+El Administrador puede habilitar o deshabilitar Drive para todos desde
+**Conocimiento y permisos por rol** (se guarda en MongoDB,
+`configuracion_sistema` → `google_drive`). Deshabilitado, el asistente deja de
+consultar los reportes de Drive, pero el enlace **Drive compartido** del inicio
+sigue visible porque es un enlace global.
 
 La integración necesita que la cuenta de servicio o credencial de aplicación
 configurada tenga acceso a la carpeta compartida. El identificador de carpeta
@@ -286,8 +336,21 @@ mecanismo de seguridad.
 ### Contraseña de la plataforma
 
 El perfil permite cambiar la contraseña actual y configurar o cambiar una
-contraseña propia para la aplicación. En caso de olvido, puede solicitarse un
+contraseña propia para la aplicación. El botón **Guardar cambios** de los datos
+personales está en la fila de la foto de perfil, a la derecha. En caso de olvido, puede solicitarse un
 código por correo y definir una nueva contraseña con ese código.
+
+### Foto de perfil
+
+- Desde **Mi perfil** se puede subir, cambiar o quitar una foto (JPG, PNG o
+  WebP, hasta 15 MB el original). El navegador la recorta al centro y la reduce
+  a 400×400 en WebP antes de enviarla, de modo que pesa decenas de KB sin
+  perder calidad visible.
+- El backend valida el formato por su contenido, admite hasta 600 KB y guarda
+  un único archivo por usuario en `backend/storage/perfiles/`. En Firestore
+  solo queda `fotoPerfilVersion`, que sirve para refrescar la caché.
+- La foto aparece en la esquina superior junto al correo; al pulsarla se abre
+  **Mi perfil**. Sin foto se muestra la inicial del nombre.
 
 ### Verificación OTP
 
@@ -323,6 +386,14 @@ filtros, búsqueda, indicadores y accesos para contactar al responsable.
   relevante a la base de conocimiento (MongoDB/RAG) para consultas de IA.
 - Los recordatorios usan la fecha de corte configurada y pueden enviarse por
   correo, SMS o WhatsApp según la disponibilidad del servicio.
+- **Recordatorios por correo**: el panel **Avisos de pago de Starlink** muestra
+  a las personas con acceso al módulo. Para cada una se activa o desactiva el
+  envío (campana) y se elige, arrastrando un punto sobre una línea, **un día
+  antes del vencimiento** (el mismo día, 1, 2, 3, 5, 7, 10 o 15) y **un día
+  después** (1 a 15 días, o **Nunca**). El aviso posterior solo se envía si el
+  pago sigue sin registrarse. **Enviar ahora** manda en el momento un correo
+  con los pagos pendientes. El administrador ve a todos; los demás, solo su
+  propia fila.
 - El número de teléfono se normaliza para reducir errores de envío.
 - El módulo administra datos internos; no consulta ni modifica el portal externo
   de Starlink.
@@ -341,9 +412,10 @@ usuarios autenticados. Presenta:
   - **Frontend**: React y Vite.
   - **Backend**: Node.js y Express.
   - **Datos**: Firebase y MongoDB Atlas.
-  - **IA**: Gemini y Ollama.
+  - **IA**: Gemini.
   - **Integraciones**: Google Drive, Starlink y cPanel/MySQL.
-- Créditos de desarrollo y contacto:
+- Créditos de desarrollo y contacto (el nombre del desarrollador enlaza a
+  `https://kevinara21.netlify.app/`):
   - `kevinnizama21@gmail.com` (`mailto:`)
   - `+51 970 199 625` (`https://wa.me/51970199625`)
 
@@ -378,6 +450,12 @@ usuarios autenticados. Presenta:
 ### Accesibilidad y responsive
 
 - El frontend adapta el menú y topbar a pantallas pequeñas.
+- En **Gestionar usuarios** (móvil y escritorio), textos, selectores y el
+  botón **Eliminar** comparten tamaño y altura.
+- En **Archivos**, en modo selección se puede marcar un archivo tocando
+  cualquier parte de su tarjeta.
+- En **Recursos**, cada tarjeta muestra a la derecha los iconos de tipo y la
+  versión en columna; autor y acciones quedan alineados abajo.
 - En móvil, la etiqueta de sección del topbar se oculta para optimizar espacio.
 - Se mantienen controles accesibles y estados legibles para tecnologías de
   asistencia.
@@ -401,7 +479,7 @@ backend/
       webEmpresa.service.js      Rastreo/indexación de la web corporativa
       corporateEmail.service.js  SMTP y códigos por correo
       starlinkReminders.service.js Recordatorios de pago
-  storage/                       Archivos publicados (no versionados)
+  storage/                       Archivos publicados y fotos de perfil (no versionados)
   inventory-bridge.php           Puente de lectura del hosting (instalar aparte)
 frontend/
   src/
@@ -409,7 +487,10 @@ frontend/
     components/Dashboard.jsx     Navegación, topbar, campana y módulos
     components/Archivos.jsx      Biblioteca, subida, borradores y versiones
     components/MonitoreoPozos.jsx Enlaces de monitoreo
-    components/Perfil.jsx        Perfil, OTP y contraseña de plataforma
+    components/Perfil.jsx        Perfil, foto, OTP y contraseña de plataforma
+    components/AvisosAsistente.jsx Avisos periódicos de ayuda sobre el botón IA
+    components/RecordatoriosStarlink.jsx Destinatarios y días de recordatorio
+    hooks/useFotoPerfil.js       Carga de la foto de perfil con caché
     components/Recursos.jsx      Catálogo, descargas y versiones
     components/SubirRecursos.jsx Publicación administrativa de recursos
     pages/Chatbot.jsx            Chat SSE, fuentes y voz
@@ -530,6 +611,7 @@ administrativos comprueban el rol desde el backend. Para SSE por `EventSource`,
 | Grupo | Rutas representativas | Uso |
 |---|---|---|
 | Perfil y cuenta | `GET/PUT /api/perfil`, `POST /api/password/solicitar`, `POST /api/password/restablecer`, `PUT /api/password/cambiar` | Validar sesión, actualizar perfil y credenciales |
+| Foto de perfil | `GET/PUT/DELETE /api/perfil/foto` | Ver, subir o quitar la foto propia |
 | Verificación | `POST /api/otp/solicitar`, `POST /api/otp/verificar` | Enviar y validar códigos |
 | Chat | `POST /api/chat` | Respuesta SSE del asistente |
 | Eventos en vivo | `GET /api/eventos` | SSE para notificaciones en tiempo real a usuarios activos |
@@ -539,11 +621,13 @@ administrativos comprueban el rol desde el backend. Para SSE por `EventSource`,
 | Roles | `DELETE /api/admin/rag/permisos/:rol` | Eliminar rol; admite migración de usuarios a otro rol |
 | Papelera | `GET /api/papelera`, `/api/papelera/lote/restaurar`, `/api/papelera/lote/definitivo` | Restauración y borrado |
 | Inventarios | `/api/admin/sync/inventario-mwd`, `/api/admin/sync/inventario-motores`, `/api/admin/sync/inventarios/estado` | Sincronización y estado |
-| Web institucional | `/api/admin/web-empresa/actualizar`, `/api/admin/web-empresa/estado` | Actualización de contenido institucional |
+| Web institucional | `/api/admin/web-empresa/actualizar`, `/api/admin/web-empresa/estado`, `PUT /api/admin/web-empresa` | Actualización de contenido institucional e interruptor de la fuente |
+| Google Drive | `GET /api/config/drive`, `PUT /api/admin/drive` | Interruptor global de Drive para el asistente |
 | Recursos | `GET /api/recursos`, `/api/admin/upload-recurso-unificado` | Catálogo y publicación administrativa |
 | Versiones de recursos | `GET/POST /api/recursos/:id/versiones`, `PUT /api/recursos/:id/versiones/:versionId/activar`, `DELETE /api/recursos/:id/versiones/:versionId` | Historial, publicación, activación y eliminación |
 | Monitoreo | `GET/POST /api/monitoreo`, `PUT/DELETE /api/monitoreo/:id` | Enlaces compartidos |
 | Starlink | `/api/admin/starlink`, `/api/admin/starlink/sync-mongodb` | Registros, actualización y sincronización |
+| Recordatorios Starlink | `GET /api/admin/starlink/recordatorios/destinatarios`, `PUT .../destinatarios/:uid`, `POST .../destinatarios/:uid/enviar` | Destinatarios, días de aviso y envío inmediato |
 | Usuarios | `/api/admin/usuarios`, `PUT /api/admin/usuarios/:uid` | Administración de cuenta, rol y estado |
 
 La lista es una guía de grupos funcionales, no sustituye el contrato de cada

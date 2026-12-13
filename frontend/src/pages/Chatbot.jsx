@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { FiDownload, FiTrash2, FiVolume2, FiVolumeX } from 'react-icons/fi';
+import { FiDownload, FiSettings, FiTrash2, FiVolume2, FiVolumeX } from 'react-icons/fi';
 import { MdHeadset, MdHeadsetOff, MdStop, MdVolumeUp } from 'react-icons/md';
 import { API_URL } from '../services/api';
 
@@ -141,41 +141,149 @@ function renderizarTextoEnriquecido(texto, esUsuario = false) {
   return fragmentos;
 }
 
-// Resalta la palabra que el asistente está leyendo en voz alta. Divide el
-// texto visible (sin formato) en palabras y sombrea la que corresponde al
-// índice indicado, conservando el resto del contenido y los enlaces.
-// El conteo de palabras usa la MISMA lista que el narrador (palabrasParaVoz)
-// para que el índice coincida y el sombreado no se quede atascado.
-function renderizarConGuia(texto, palabraResaltada, palabras) {
-  const base = limpiarFormatoRespuesta(texto);
-  if (palabraResaltada == null || !palabras || !palabras.length) {
-    return renderizarTextoEnriquecido(base);
-  }
+// ============================================================================
+// Respuestas del bot con formato ligero (listas y negritas)
+// ----------------------------------------------------------------------------
+// Las respuestas rápidas del inventario llegan como texto con viñetas
+// ("- **Código 1** — PDM ..."), listas numeradas ("1. ...") y sublistas con
+// dos espacios ("  - ..."). Se convierten en <ul>/<ol> reales y **negritas**
+// en <strong>, sin depender de una librería de markdown completa. Lo demás
+// (enlaces, correos, teléfonos) sigue pasando por renderizarTextoEnriquecido.
+// ============================================================================
+const PATRON_ITEM_LISTA = /^(\s*)(?:[-*•]|(\d+)[.)])\s+(.*)$/;
+const PATRON_TITULO = /^\s*#{1,6}\s+(.*)$/;
 
-  // Se recorre el texto y se cuenta palabra por palabra comparando con la
-  // lista del narrador: la palabra en la posición palabraResaltada se resalta.
-  const tokens = base.split(/(\s+)/);
-  let indicePalabra = 0;
-
-  return tokens.map((token, i) => {
-    if (/^\s*$/.test(token)) return token;
-    const esActual = indicePalabra === palabraResaltada;
-    indicePalabra += 1;
-    if (esActual) {
-      return (
-        <mark key={`guia-${i}`} className="chat-guia-palabra">
-          {token}
-        </mark>
-      );
+// Con `guia` (lectura en voz alta) cada palabra visible se numera en orden y
+// se resalta la que coincide con guia.objetivo. El orden es el mismo que el de
+// palabrasParaVoz: las viñetas no se leen ni se cuentan, y los ** tampoco.
+function renderizarPalabrasConGuia(texto, prefijo, guia) {
+  return String(texto).split(/(\s+)/).map((token, i) => {
+    if (!token || /^\s+$/.test(token)) return token;
+    const indice = guia.contador;
+    guia.contador += 1;
+    if (indice === guia.objetivo) {
+      return <mark key={`${prefijo}-g${i}`} className="chat-guia-palabra">{token}</mark>;
     }
-    return <React.Fragment key={`guia-${i}`}>{renderizarTextoEnriquecido(token)}</React.Fragment>;
+    return <React.Fragment key={`${prefijo}-g${i}`}>{renderizarTextoEnriquecido(token)}</React.Fragment>;
   });
+}
+
+function renderizarInline(texto, prefijo, guia = null) {
+  const pintar = (fragmento, llave) => (guia
+    ? renderizarPalabrasConGuia(fragmento, llave, guia)
+    : renderizarTextoEnriquecido(fragmento));
+  return String(texto)
+    .split(/(\*\*[^*\n]+?\*\*)/g)
+    .filter((parte) => parte !== '')
+    .map((parte, i) => {
+      const negrita = /^\*\*([^*\n]+?)\*\*$/.exec(parte);
+      if (negrita) {
+        return <strong key={`${prefijo}-b${i}`}>{pintar(negrita[1], `${prefijo}-b${i}`)}</strong>;
+      }
+      return <React.Fragment key={`${prefijo}-t${i}`}>{pintar(parte, `${prefijo}-t${i}`)}</React.Fragment>;
+    });
+}
+
+function analizarBloquesRespuesta(texto) {
+  const bloques = [];
+  let separado = true;
+  String(texto || '').replace(/\r\n/g, '\n').split('\n').forEach((linea) => {
+    if (!linea.trim()) {
+      separado = true;
+      return;
+    }
+    const ultimo = bloques[bloques.length - 1];
+    const item = PATRON_ITEM_LISTA.exec(linea);
+    if (item) {
+      const sangria = item[1].replace(/\t/g, '  ').length;
+      const ordenada = Boolean(item[2]);
+      const contenido = item[3];
+      const esLista = ultimo && (ultimo.tipo === 'ul' || ultimo.tipo === 'ol');
+      if (sangria >= 2 && esLista && ultimo.items.length) {
+        ultimo.items[ultimo.items.length - 1].hijos.push({ texto: contenido, ordenada });
+      } else if (esLista && ultimo.tipo === (ordenada ? 'ol' : 'ul')) {
+        ultimo.items.push({ texto: contenido, hijos: [] });
+      } else {
+        bloques.push({
+          tipo: ordenada ? 'ol' : 'ul',
+          inicio: ordenada ? Number(item[2]) : undefined,
+          items: [{ texto: contenido, hijos: [] }],
+        });
+      }
+      separado = false;
+      return;
+    }
+    const titulo = PATRON_TITULO.exec(linea);
+    if (titulo) {
+      bloques.push({ tipo: 'titulo', texto: titulo[1] });
+      separado = true;
+      return;
+    }
+    if (!separado && ultimo?.tipo === 'p') {
+      ultimo.lineas.push(linea.trim());
+    } else {
+      bloques.push({ tipo: 'p', lineas: [linea.trim()] });
+    }
+    separado = false;
+  });
+  return bloques;
+}
+
+// palabraGuia: índice de la palabra que se está leyendo en voz alta (o null).
+function renderizarRespuestaBot(texto, palabraGuia = null) {
+  const bloques = analizarBloquesRespuesta(texto);
+  const guia = palabraGuia == null ? null : { objetivo: palabraGuia, contador: 0 };
+  return (
+    <div className="chat-md">
+      {bloques.map((bloque, b) => {
+        if (bloque.tipo === 'titulo') {
+          return <p key={b} className="chat-md__titulo">{renderizarInline(bloque.texto, `h${b}`, guia)}</p>;
+        }
+        if (bloque.tipo === 'p') {
+          return (
+            <p key={b} className="chat-md__p">
+              {bloque.lineas.map((linea, l) => (
+                <React.Fragment key={l}>
+                  {l > 0 && <br />}
+                  {renderizarInline(linea, `p${b}-${l}`, guia)}
+                </React.Fragment>
+              ))}
+            </p>
+          );
+        }
+        const Lista = bloque.tipo === 'ol' ? 'ol' : 'ul';
+        return (
+          <Lista key={b} className="chat-md__lista" start={bloque.inicio}>
+            {bloque.items.map((item, k) => (
+              <li key={k}>
+                {renderizarInline(item.texto, `l${b}-${k}`, guia)}
+                {item.hijos.length > 0 && (
+                  <ul className="chat-md__lista chat-md__lista--anidada">
+                    {item.hijos.map((hijo, h) => (
+                      <li key={h}>{renderizarInline(hijo.texto, `l${b}-${k}-${h}`, guia)}</li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            ))}
+          </Lista>
+        );
+      })}
+    </div>
+  );
 }
 
 // ============================================================================
 // Componente principal
 // ============================================================================
-export default function Chatbot({ token, uid, nombreUsuario }) {
+export default function Chatbot({
+  token,
+  uid,
+  nombreUsuario,
+  abierto = true,
+  avisosActivos = true,
+  onCambiarAvisos,
+}) {
   // Log de carga (solo 1 vez por vida de la página y solo en dev)
   useEffect(() => {
     if (chatbotLogImpreso) return;
@@ -187,6 +295,31 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
   }, []);
 
   const [pregunta, setPregunta] = useState('');
+  const [configAbierta, setConfigAbierta] = useState(false);
+  const configRef = useRef(null);
+
+  // El menú de configuración se cierra al hacer clic fuera, con Escape o al
+  // cerrar el panel del asistente.
+  useEffect(() => {
+    if (!configAbierta) return undefined;
+    const alClicFuera = (evento) => {
+      if (!configRef.current?.contains(evento.target)) setConfigAbierta(false);
+    };
+    const alEscape = (evento) => {
+      if (evento.key === 'Escape') setConfigAbierta(false);
+    };
+    document.addEventListener('mousedown', alClicFuera);
+    document.addEventListener('keydown', alEscape);
+    return () => {
+      document.removeEventListener('mousedown', alClicFuera);
+      document.removeEventListener('keydown', alEscape);
+    };
+  }, [configAbierta]);
+
+  useEffect(() => {
+    if (!abierto) setConfigAbierta(false);
+  }, [abierto]);
+
   const [historial, setHistorial] = useState([]);
   const [cargando, setCargando] = useState(false);
   const [sonidoRespuesta, setSonidoRespuesta] = useState(() => {
@@ -288,7 +421,11 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
     }
   };
 
+  // Las viñetas y números de lista al inicio de línea no se leen ("guion",
+  // "uno punto"): la lista ya se ve en pantalla y así el sombreado cuenta las
+  // mismas palabras que renderizarRespuestaBot.
   const limpiarTextoParaVoz = (texto) => String(texto || '')
+    .replace(/^[ \t]*(?:[-*•]|\d+[.)])[ \t]+/gm, '')
     .replace(/<[^>]+>/g, ' ')
     .replace(/[*_`#>|~]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -761,13 +898,14 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
   // =========================================================================
   const manejarEnvio = async (e) => {
     e.preventDefault();
+    const textoConsulta = pregunta;
 
     logDebug('====================================');
     logDebug('manejarEnvio() EJECUTADO');
-    logDebug('Pregunta actual:', pregunta);
+    logDebug('Pregunta actual:', textoConsulta);
     logDebug('====================================');
 
-    if (!pregunta.trim()) {
+    if (!textoConsulta.trim()) {
       logDebug('Pregunta vacía, se ignora.');
       return;
     }
@@ -777,7 +915,7 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
       return;
     }
 
-    const consultaUsuario = pregunta.trim();
+    const consultaUsuario = textoConsulta.trim();
     logDebug('Consulta enviada:', consultaUsuario);
 
     setPregunta('');
@@ -1179,7 +1317,7 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
         : '';
 
       lineas.push(`${autor}${sufijoTiempo}:`);
-      lineas.push(mensaje.texto || '(sin contenido)');
+      lineas.push(mensaje.texto ? limpiarFormatoRespuesta(mensaje.texto) : '(sin contenido)');
 
       const descargas = (mensaje.fuentes || [])
         .flatMap((fuente) => fuente.descargas || [])
@@ -1260,6 +1398,37 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
         </div>
 
         <div className="chatbot-toolbar__right">
+          <div className="chatbot-config" ref={configRef}>
+              <button
+                type="button"
+                className={`chatbot-tool-button chatbot-tool-button--compact${configAbierta ? ' is-active' : ''}`}
+                onClick={() => setConfigAbierta((abierta) => !abierta)}
+                aria-expanded={configAbierta}
+                aria-haspopup="true"
+                title="Configuración del asistente"
+              >
+                <FiSettings aria-hidden="true" />
+              </button>
+              {configAbierta && (
+                <div className="chatbot-config__menu" role="dialog" aria-label="Configuración del asistente">
+                  <span className="chatbot-config__titulo">Configuración</span>
+                  {onCambiarAvisos && (
+                  <label className="chatbot-config__opcion">
+                    <span>
+                      <strong>Avisos de ayuda</strong>
+                      <small>Mensajes periódicos sobre lo que puede hacer el asistente.</small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="chatbot-config__switch"
+                      checked={avisosActivos}
+                      onChange={(e) => onCambiarAvisos(e.target.checked)}
+                    />
+                  </label>
+                  )}
+                </div>
+              )}
+            </div>
           {historial.length > 0 && (
             <button
               type="button"
@@ -1270,7 +1439,7 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
                 ? 'Espera a que termine la respuesta para descargar el chat'
                 : 'Descargar esta conversación como archivo de texto'}
             >
-              <FiDownload aria-hidden="true" /> Descargar chat
+              <FiDownload aria-hidden="true" /> Chat
             </button>
           )}
         </div>
@@ -1351,7 +1520,10 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
                       : '12px 12px 12px 3px',
                   lineHeight: 1.55,
                   fontSize: '14px',
-                  whiteSpace: 'pre-wrap',
+                  // Las respuestas del bot se pintan con bloques (párrafos y
+                  // listas); el texto plano del usuario y la guía de lectura
+                  // conservan los saltos de línea originales.
+                  whiteSpace: esUsuario ? 'pre-wrap' : 'normal',
                   border:
                     esUsuario ? 'none' : '1px solid var(--color-border)',
                   boxShadow:
@@ -1364,9 +1536,9 @@ export default function Chatbot({ token, uid, nombreUsuario }) {
                 }}
               >
                 {msg.texto ? (
-                  !esUsuario && mensajeLeyendo === i
-                    ? renderizarConGuia(msg.texto, palabraLeyendo, palabrasParaVoz(msg.texto))
-                    : renderizarTextoEnriquecido(msg.texto, esUsuario)
+                  esUsuario
+                    ? renderizarTextoEnriquecido(msg.texto, true)
+                    : renderizarRespuestaBot(msg.texto, mensajeLeyendo === i ? palabraLeyendo : null)
                 ) : (
                   <span
                     style={{

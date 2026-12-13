@@ -22,6 +22,8 @@ import {
 import { FaRobot } from 'react-icons/fa';
 import { apiFetch } from '../services/api';
 import ThemeToggle from './common/ThemeToggle';
+import AvisosAsistente, { guardarAvisosActivos, leerAvisosActivos } from './AvisosAsistente';
+import useFotoPerfil from '../hooks/useFotoPerfil';
 
 // Cada vista se descarga la primera vez que se abre: el panel inicial ya no
 // arrastra el peso del chat, los paneles de administración y la papelera.
@@ -48,14 +50,13 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   // módulo independiente (no una categoría de documentos) y se habilita
   // por rol desde el panel de administración.
   const [puedeUsarStarlink, setPuedeUsarStarlink] = useState(false);
-  // Interruptor global de Google Drive: si el Administrador lo apaga, el
-  // acceso a la carpeta compartida se oculta para todos.
-  const [driveHabilitado, setDriveHabilitado] = useState(true);
   const [puedeUsarRecursos, setPuedeUsarRecursos] = useState(false);
   const [puedeUsarArchivos, setPuedeUsarArchivos] = useState(false);
   const [menuAbierto, setMenuAbierto] = useState(false);
   const [asistenteAbierto, setAsistenteAbierto] = useState(false);
   const [asistenteCargado, setAsistenteCargado] = useState(false);
+  // Avisos periódicos de ayuda del asistente: preferencia por usuario.
+  const [avisosAsistente, setAvisosAsistente] = useState(() => leerAvisosActivos(usuario?.uid));
   const [monitoreoAbierto, setMonitoreoAbierto] = useState(false);
   const [notificacionesAbiertas, setNotificacionesAbiertas] = useState(false);
   const panelAsistenteRef = useRef(null);
@@ -72,6 +73,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
     ocultarNavTimerRef.current = setTimeout(() => nav.classList.remove('scrolling'), 500);
   };
   const esAdministrador = normalizarRol(usuario?.rol) === 'administrador';
+  const fotoPerfilUrl = useFotoPerfil(token, usuario?.fotoPerfilVersion);
   const nombreCompleto = [usuario?.nombre, usuario?.apellido].filter(Boolean).join(' ') || 'Usuario';
   const notificacionesSinLeer = notificacionesVivas.filter((n) => !n.leida).length;
 
@@ -95,16 +97,6 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
     return () => { vigente = false; };
   }, [token, esAdministrador]);
 
-  useEffect(() => {
-    if (!token) return undefined;
-    let vigente = true;
-    apiFetch('/api/config/drive', { headers: { Authorization: `Bearer ${token}` } })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => { if (vigente && data?.ok) setDriveHabilitado(data.habilitado !== false); })
-      .catch(() => {});
-    return () => { vigente = false; };
-  }, [token, vistaActiva]);
-
   // Si el Administrador retira el acceso mientras el usuario está en una vista
   // que ya no puede usar, se vuelve al inicio.
   useEffect(() => {
@@ -116,6 +108,20 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
       && !esAdministrador;
     if (sinAccesoRecursos || sinAccesoPublicar || sinAccesoStarlink || sinAccesoArchivos) setVistaActiva('inicio');
   }, [vistaActiva, puedeUsarRecursos, puedeUsarStarlink, puedeUsarArchivos, esAdministrador]);
+
+  useEffect(() => {
+    setAvisosAsistente(leerAvisosActivos(usuario?.uid));
+  }, [usuario?.uid]);
+
+  const cambiarAvisosAsistente = (activos) => {
+    setAvisosAsistente(activos);
+    guardarAvisosActivos(usuario?.uid, activos);
+  };
+
+  const abrirAsistente = () => {
+    setAsistenteAbierto(true);
+    setAsistenteCargado(true);
+  };
 
   const alternarAsistente = () => {
     const abriendo = !asistenteAbierto;
@@ -208,7 +214,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
       case 'papelera': return (esAdministrador || puedeUsarArchivos)
         ? <Papelera token={token} usuario={usuario} />
         : <section><h1>Papelera</h1><p>Tu rol no tiene categorías de documentos asignadas. Comunícate con el administrador si necesitas acceso.</p></section>;
-      case 'perfil': return <Perfil usuario={usuario} token={token} onUsuarioActualizado={onUsuarioActualizado} />;
+      case 'perfil': return <Perfil usuario={usuario} token={token} onUsuarioActualizado={onUsuarioActualizado} fotoPerfilUrl={fotoPerfilUrl} />;
       case 'informacion-sistema': return <InformacionSistema />;
       default:
         return (
@@ -258,15 +264,15 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                 </a>
               </div>
               <div className="company-inventory-links">
-                {driveHabilitado && (
-                  <a href="https://drive.google.com/drive/folders/1Bdm_qnQ_ccSnL2MRTFfJHoPnwHju5DYd?usp=sharing" target="_blank" rel="noreferrer">
-                    <span>
-                      <strong>Drive compartido</strong>
-                      <small>Acceso a la carpeta compartida de recursos de la empresa</small>
-                    </span>
-                    <FiExternalLink aria-hidden="true" />
-                  </a>
-                )}
+                {/* Enlace global: se muestra siempre, aunque el Administrador
+                    haya deshabilitado Drive para el asistente. */}
+                <a href="https://drive.google.com/drive/folders/1Bdm_qnQ_ccSnL2MRTFfJHoPnwHju5DYd?usp=sharing" target="_blank" rel="noreferrer">
+                  <span>
+                    <strong>Drive compartido</strong>
+                    <small>Acceso a la carpeta compartida de recursos de la empresa</small>
+                  </span>
+                  <FiExternalLink aria-hidden="true" />
+                </a>
                 <a href="https://northservices.com.pe/inventorymwd/" target="_blank" rel="noreferrer">
                   <span>
                     <strong>Inventario MWD / LWD</strong>
@@ -394,7 +400,17 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
               )}
             </div>
             <span>{usuario?.email || 'Sesión activa'}</span>
-            <span className="dashboard-avatar">{(usuario?.nombre || 'U').charAt(0).toUpperCase()}</span>
+            <button
+              type="button"
+              className={`dashboard-avatar${fotoPerfilUrl ? ' dashboard-avatar--foto' : ''}`}
+              onClick={() => setVistaActiva('perfil')}
+              title="Mi perfil"
+              aria-label="Abrir mi perfil"
+            >
+              {fotoPerfilUrl
+                ? <img src={fotoPerfilUrl} alt="" />
+                : (usuario?.nombre || 'U').charAt(0).toUpperCase()}
+            </button>
           </div>
         </header>
         <div className="dashboard-view">
@@ -417,11 +433,28 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
           <div className="floating-ai-content">
               {asistenteCargado && (
                 <Suspense fallback={<div className="dashboard-view-loading">Cargando asistente…</div>}>
-                  <Chatbot token={token} uid={usuario?.uid} nombreUsuario={nombreCompleto} />
+                  <Chatbot
+                    token={token}
+                    uid={usuario?.uid}
+                    nombreUsuario={nombreCompleto}
+                    abierto={asistenteAbierto}
+                    avisosActivos={avisosAsistente}
+                    onCambiarAvisos={cambiarAvisosAsistente}
+                  />
                 </Suspense>
               )}
           </div>
         </section>
+
+      <AvisosAsistente
+        uid={usuario?.uid}
+        nombre={usuario?.nombre}
+        activo={avisosAsistente}
+        asistenteAbierto={asistenteAbierto}
+        puedeUsarManuales={puedeUsarRecursos || puedeUsarArchivos}
+        onAbrirAsistente={abrirAsistente}
+        onDesactivar={() => cambiarAvisosAsistente(false)}
+      />
 
       <button
         type="button"

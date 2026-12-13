@@ -1,4 +1,4 @@
-import { FiActivity, FiCpu, FiFolder, FiLayers, FiMail, FiMessageCircle, FiServer, FiSearch, FiUser, FiWifi } from 'react-icons/fi';
+import { FiActivity, FiCpu, FiExternalLink, FiFolder, FiLayers, FiMail, FiMessageCircle, FiServer, FiSearch, FiUser, FiWifi } from 'react-icons/fi';
 import { SiExpress, SiFirebase, SiGooglegemini, SiGoogledrive, SiMongodb, SiNodedotjs, SiReact, SiVite } from 'react-icons/si';
 
 const capacidades = [
@@ -19,7 +19,7 @@ const tecnologias = [
   { icon: SiExpress, nombre: 'Express', detalle: 'API y rutas de negocio', grupo: 'Backend' },
   { icon: SiFirebase, nombre: 'Firebase', detalle: 'Autenticación y perfiles', grupo: 'Datos' },
   { icon: SiMongodb, nombre: 'MongoDB Atlas', detalle: 'Conocimiento y búsqueda RAG', grupo: 'Datos' },
-  { icon: SiGooglegemini, nombre: 'Gemini / Ollama', detalle: 'Generación de respuestas e IA', grupo: 'Inteligencia artificial' },
+  { icon: SiGooglegemini, nombre: 'Gemini', detalle: 'Generación de respuestas e IA', grupo: 'Inteligencia artificial' },
   { icon: SiGoogledrive, nombre: 'Google Drive', detalle: 'Lectura de reportes operativos', grupo: 'Integraciones' },
   { icon: FiWifi, nombre: 'Starlink', detalle: 'Servicios y pagos', grupo: 'Integraciones' },
   { icon: FiServer, nombre: 'cPanel / MySQL', detalle: 'Inventarios del hosting', grupo: 'Integraciones' },
@@ -67,7 +67,18 @@ export default function InformacionSistema() {
               <span className="info-core__dev-icon" aria-hidden="true"><FiUser /></span>
               <div>
                 <span className="info-core__dev-label">Desarrollado por</span>
-                <strong className="info-core__dev-name">Kevin Nizama Araujo</strong>
+                <strong className="info-core__dev-name">
+                  <a
+                    href="https://kevinara21.netlify.app/"
+                    className="info-core__dev-link"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Ver la página del desarrollador"
+                  >
+                    Kevin Nizama Araujo
+                    <FiExternalLink aria-hidden="true" />
+                  </a>
+                </strong>
               </div>
             </div>
             <div className="info-core__contact">
