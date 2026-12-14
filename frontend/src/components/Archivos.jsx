@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FiCheck, FiCheckSquare, FiChevronDown, FiClock, FiDownload, FiFile, FiFilter, FiLayers, FiPaperclip, FiPlus, FiRefreshCw, FiSearch, FiSquare, FiTrash2, FiUploadCloud, FiX } from 'react-icons/fi';
+import { FiCheck, FiCheckCircle, FiCheckSquare, FiChevronDown, FiClock, FiDownload, FiFile, FiFilter, FiLayers, FiPaperclip, FiPlus, FiRefreshCw, FiSearch, FiSquare, FiTrash2, FiUploadCloud, FiX } from 'react-icons/fi';
 import { apiFetch } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 import OilLoader from './common/OilLoader';
@@ -947,7 +947,7 @@ const respuesta = await apiFetch('/api/rag/categorias', {
                             </div>
                           </div>
                           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                            {!activa && <button type="button" className="resource-icon-button" onClick={() => activarVersionArchivo(version)} title="Activar esta versión">Activar</button>}
+                            {!activa && <button type="button" className="resource-icon-button" onClick={() => activarVersionArchivo(version)} title="Activar esta versión" aria-label="Activar esta versión"><FiCheckCircle /></button>}
                             {!activa && <button type="button" className="resource-icon-button danger" onClick={() => eliminarVersionArchivo(version)} title="Eliminar versión"><FiTrash2 /></button>}
                           </div>
                         </div>

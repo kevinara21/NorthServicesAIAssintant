@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { FiBookOpen, FiBox, FiClock, FiEdit, FiLayers, FiSearch, FiTrash2, FiUploadCloud } from 'react-icons/fi';
+import { FiBookOpen, FiBox, FiCheckCircle, FiClock, FiEdit, FiLayers, FiSearch, FiTrash2, FiUploadCloud } from 'react-icons/fi';
 import { apiFetch } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 import OilLoader from './common/OilLoader';
@@ -148,6 +148,7 @@ export default function Recursos({ token, uid, esAdministrador }) {
     setSubiendoVersion(true);
     try {
       const formData = new FormData();
+      formData.append('nombre', versionesModal.nombre || '');
       formData.append('version', nuevaVersion.version.trim());
       formData.append('descripcion', nuevaVersion.descripcion.trim() || versionesModal.descripcion || '');
       if (nuevaVersion.zip) formData.append('zip', nuevaVersion.zip);
@@ -327,7 +328,7 @@ export default function Recursos({ token, uid, esAdministrador }) {
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                          {!activa && <button type="button" className="resource-icon-button" onClick={() => activarVersion(version)} title="Activar esta versión">Activar</button>}
+                          {!activa && <button type="button" className="resource-icon-button" onClick={() => activarVersion(version)} title="Activar esta versión" aria-label="Activar esta versión"><FiCheckCircle /></button>}
                           {!activa && <button type="button" className="resource-icon-button danger" onClick={() => eliminarVersion(version)} title="Eliminar versión"><FiTrash2 /></button>}
                         </div>
                       </div>

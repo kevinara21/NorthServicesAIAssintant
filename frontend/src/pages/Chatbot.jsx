@@ -546,6 +546,31 @@ export default function Chatbot({
 
     // Palabras del texto limpio (mismo criterio que el render del guía).
     const palabras = palabrasParaVoz(limpio);
+    if (!palabras.length) return false;
+
+    // La respuesta se narra por FRASES (una utterance por frase, todas en
+    // cola). Cada onstart es un punto real de sincronización: el sombreado se
+    // recoloca en la primera palabra de esa frase, así el desfase del
+    // temporizador nunca se acumula más allá de una frase. Además evita el
+    // corte de Chrome Android en utterances largas (~15 s).
+    const finDeFrase = /[.?!…;:]$/;
+    const frases = [];
+    let inicioFrase = 0;
+    palabras.forEach((palabra, i) => {
+      const largo = i - inicioFrase + 1;
+      const esUltima = i === palabras.length - 1;
+      const corteNatural = finDeFrase.test(palabra) && largo >= 3;
+      const corteComa = /,$/.test(palabra) && largo >= 14;
+      if (esUltima || corteNatural || corteComa || largo >= 28) {
+        frases.push({ desde: inicioFrase, hasta: i, texto: palabras.slice(inicioFrase, i + 1).join(' ') });
+        inicioFrase = i + 1;
+      }
+    });
+
+    // Sesión de lectura: si se cancela o empieza otra, las utterances viejas
+    // dejan de tocar el estado.
+    const sesion = { id: Date.now() };
+    const esSesionActiva = () => utteranceEnCursoRef.current === sesion;
 
     const detenerTemporizador = () => {
       if (temporizadorGuiaRef.current) {
@@ -554,134 +579,140 @@ export default function Chatbot({
       }
     };
 
-    // Sombreado estimado: onboundary no existe en la mayoría de móviles, así
-    // que la palabra activa avanza con un temporizador proporcional a la
-    // longitud de cada palabra y a la velocidad de lectura. Si el navegador SÍ
-    // emite onboundary (PC), se cancela el temporizador y se usa el índice real.
-    const avanzarConTiempo = () => {
+    // Estimación base de la duración de cada palabra (voz es-ES). Solo es un
+    // punto de partida: `escala` se recalibra con la duración real de cada
+    // frase terminada, así se adapta a la velocidad del teléfono y de la voz.
+    const duracionBase = (palabra) => Math.max(
+      180,
+      (palabra.replace(/[^\p{L}\p{N}]/gu, '').length + 2) / (26 * rate) * 1000
+    );
+    const pausaInterna = (palabra) => {
+      if (/[,;:]$/.test(palabra)) return 380;
+      if (/\//.test(palabra)) return 220;
+      return 0;
+    };
+    let escala = 1;
+    let boundaryReal = false; // el navegador emite onboundary: se usa el índice real
+
+    const sombrearFrase = (frase) => {
       detenerTemporizador();
-      if (!palabras.length) return;
-      // Caracteres por segundo de una voz es-ES. En móvil el motor suele ser
-      // más lento que en PC y además arranca con retardo, así que se estima
-      // conservador (~26 c/s) y se espera un poco antes de la primera palabra.
-      const duracionBase = (palabra) => Math.max(
-        220,
-        (palabra.replace(/[^\p{L}\p{N}]/gu, '').length + 2) / (26 * rate) * 1000
-      );
-      // La voz hace pausas al final de frases y cláusulas; se suman para que el
-      // sombreado no se adelante en los puntos y comas.
-      const pausaSigno = (palabra) => {
-        const final = palabra.slice(-1);
-        if (final === '.' || final === '?' || final === '!' || final === '…') return 800;
-        if (final === ',' || final === ';' || final === ':') return 600;
-        // Unidades compuestas como ft/Lbs, kg/cm2 o m3/min se leen más despacio.
-        if (/\//.test(palabra)) return 260;
-        return 0;
-      };
-      const duracionPalabra = (palabra) => duracionBase(palabra) + pausaSigno(palabra);
-      const retardoArranque = 350;
-      let posicion = 0;
+      let posicion = frase.desde;
       setPalabraLeyendo(posicion);
+      if (boundaryReal) return;
       const avanzar = () => {
+        // Nunca se pasa de la última palabra de la frase: espera al onstart de
+        // la siguiente para seguir.
+        if (posicion >= frase.hasta) return;
+        const palabra = palabras[posicion];
         temporizadorGuiaRef.current = setTimeout(() => {
+          if (!esSesionActiva() || boundaryReal) return;
           posicion += 1;
-          if (posicion >= palabras.length) {
-            detenerTemporizador();
-            return;
-          }
           setPalabraLeyendo(posicion);
           avanzar();
-        }, duracionPalabra(palabras[posicion]));
+        }, (duracionBase(palabra) + pausaInterna(palabra)) * escala);
       };
-      temporizadorGuiaRef.current = setTimeout(avanzar, retardoArranque);
+      avanzar();
     };
 
-    const construirUtterance = () => {
-      const utterance = new SpeechSynthesisUtterance(limpio);
-      utterance.lang = 'es-ES';
-      utterance.rate = rate;
-      utterance.pitch = rate;
-      utterance.volume = 1;
-
-      const vozElegida = elegirVozDelBot(sintesis.getVoices?.() || [])
-        || elegirVozEspanolMasculina(sintesis.getVoices?.() || []);
-      if (vozElegida) {
-        utterance.voice = vozElegida;
+    const estimarFrase = (frase) => {
+      let total = 0;
+      for (let i = frase.desde; i <= frase.hasta; i += 1) {
+        total += duracionBase(palabras[i]) + (i < frase.hasta ? pausaInterna(palabras[i]) : 0);
       }
-
-      utterance.onstart = () => {
-        arranco = true;
-        if (utteranceEnCursoRef.current !== utterance) return;
-        setMensajeLeyendo(indice);
-        avanzarConTiempo();
-      };
-      // Cuando el navegador lo emite (PC), da el índice real y cancela el
-      // temporizador. En móvil rara vez llega y el temporizador sigue igual.
-      utterance.onboundary = (event) => {
-        if (event.name && event.name !== 'word') return;
-        if (utteranceEnCursoRef.current !== utterance) return;
-        detenerTemporizador();
-        const hasta = limpio.slice(0, event.charIndex);
-        const palabrasAntes = hasta.split(/\s+/).filter(Boolean).length;
-        const enInicioDePalabra = hasta === '' || /\s$/.test(hasta);
-        setPalabraLeyendo(enInicioDePalabra ? palabrasAntes : Math.max(palabrasAntes - 1, 0));
-      };
-      utterance.onend = () => {
-        if (utteranceEnCursoRef.current === utterance) {
-          utteranceEnCursoRef.current = null;
-          detenerTemporizador();
-          setMensajeLeyendo(null);
-          setPalabraLeyendo(null);
-        }
-      };
-      utterance.onerror = () => {
-        if (utteranceEnCursoRef.current === utterance) {
-          utteranceEnCursoRef.current = null;
-          detenerTemporizador();
-          setMensajeLeyendo(null);
-          setPalabraLeyendo(null);
-        }
-      };
-
-      return utterance;
+      return total;
     };
 
-    const limpiar = () => {
+    const terminar = () => {
+      if (!esSesionActiva()) return;
       utteranceEnCursoRef.current = null;
       detenerTemporizador();
       setMensajeLeyendo(null);
       setPalabraLeyendo(null);
     };
 
-    let utterance = construirUtterance();
-    utteranceEnCursoRef.current = utterance;
+    const vozElegida = elegirVozDelBot(sintesis.getVoices?.() || [])
+      || elegirVozEspanolMasculina(sintesis.getVoices?.() || []);
+
+    const construirUtterance = (frase, numero) => {
+      const utterance = new SpeechSynthesisUtterance(frase.texto);
+      utterance.lang = 'es-ES';
+      utterance.rate = rate;
+      utterance.pitch = rate;
+      utterance.volume = 1;
+      if (vozElegida) utterance.voice = vozElegida;
+
+      let inicio = 0;
+      utterance.onstart = () => {
+        arranco = true;
+        if (!esSesionActiva()) return;
+        inicio = performance.now();
+        if (numero === 0) setMensajeLeyendo(indice);
+        sombrearFrase(frase);
+      };
+      // Cuando el navegador lo emite (PC, iOS y algunas voces Android) da el
+      // índice real de la palabra dentro de la frase.
+      utterance.onboundary = (event) => {
+        if (event.name && event.name !== 'word') return;
+        if (!esSesionActiva()) return;
+        boundaryReal = true;
+        detenerTemporizador();
+        const hasta = frase.texto.slice(0, event.charIndex);
+        const palabrasAntes = hasta.split(/\s+/).filter(Boolean).length;
+        const enInicioDePalabra = hasta === '' || /\s$/.test(hasta);
+        const local = enInicioDePalabra ? palabrasAntes : Math.max(palabrasAntes - 1, 0);
+        setPalabraLeyendo(Math.min(frase.desde + local, frase.hasta));
+      };
+      utterance.onend = () => {
+        if (!esSesionActiva()) return;
+        // Recalibra con la duración real de la frase (media suavizada).
+        if (inicio && !boundaryReal) {
+          const real = performance.now() - inicio;
+          const estimado = estimarFrase(frase);
+          if (estimado > 0 && real > 150) {
+            const ratio = Math.min(Math.max(real / estimado, 0.5), 2.5);
+            escala = escala * 0.4 + ratio * 0.6;
+          }
+        }
+        if (numero === frases.length - 1) terminar();
+      };
+      utterance.onerror = (event) => {
+        // "interrupted"/"canceled" llegan al cancelar: no es un fallo real.
+        if (event?.error === 'interrupted' || event?.error === 'canceled') return;
+        terminar();
+      };
+      return utterance;
+    };
+
+    const encolarFrases = () => {
+      frases.forEach((frase, numero) => sintesis.speak(construirUtterance(frase, numero)));
+    };
+
+    utteranceEnCursoRef.current = sesion;
 
     try {
       sintesis.resume?.();
-      sintesis.speak(utterance);
+      encolarFrases();
     } catch (error) {
       logDebug('No se pudo leer la respuesta en voz:', error);
-      limpiar();
+      terminar();
       return false;
     }
 
     // Chromium a veces ignora speak() (cola atascada) y onstart nunca dispara;
-    // se reintenta una sola vez creando una utterance nueva.
+    // se reintenta una sola vez volviendo a encolar las frases.
     setTimeout(() => {
-      if (arranco || reintentoHecho || utteranceEnCursoRef.current !== utterance) return;
+      if (arranco || reintentoHecho || !esSesionActiva()) return;
       reintentoHecho = true;
       try {
         sintesis.cancel();
-        utterance = construirUtterance();
-        utteranceEnCursoRef.current = utterance;
         setTimeout(() => {
-          if (utteranceEnCursoRef.current !== utterance) return;
+          if (!esSesionActiva()) return;
           try {
             sintesis.resume?.();
-            sintesis.speak(utterance);
+            encolarFrases();
           } catch (errorReintento) {
             logDebug('No se pudo reintentar la lectura en voz:', errorReintento);
-            limpiar();
+            terminar();
           }
         }, 40);
       } catch (error) {
@@ -733,6 +764,10 @@ export default function Chatbot({
       // ignorar
     }
     utteranceEnCursoRef.current = null;
+    if (temporizadorGuiaRef.current) {
+      clearTimeout(temporizadorGuiaRef.current);
+      temporizadorGuiaRef.current = null;
+    }
     setMensajeLeyendo(null);
     setPalabraLeyendo(null);
   };
@@ -1530,9 +1565,6 @@ export default function Chatbot({
                     esUsuario
                       ? 'none'
                       : '0 1px 2px rgba(0,0,0,0.04)',
-                  ...(conEscucha
-                    ? { position: 'relative', paddingRight: 46, paddingBottom: 14 }
-                    : {}),
                 }}
               >
                 {msg.texto ? (
@@ -1551,21 +1583,26 @@ export default function Chatbot({
                 )}
 
                 {conEscucha && (
-                  <button
-                    type="button"
-                    className="chatbot-tool-button chatbot-tool-button--compact chatbot-btn-escuchar"
-                    onClick={() => {
-                      if (mensajeLeyendo === i) {
-                        detenerVoz();
-                      } else {
-                        hablarTexto(msg.texto, i);
-                      }
-                    }}
-                    aria-pressed={mensajeLeyendo === i}
-                    title={mensajeLeyendo === i ? 'Detener lectura' : 'Escuchar respuesta'}
-                  >
-                    {mensajeLeyendo === i ? <MdStop aria-hidden="true" /> : <MdVolumeUp aria-hidden="true" />}
-                  </button>
+                  // Pie integrado en la respuesta (no flotante): ocupa su
+                  // propia fila, así nunca queda texto detrás del botón.
+                  <div className="chat-respuesta-acciones">
+                    <button
+                      type="button"
+                      className={`chatbot-btn-escuchar${mensajeLeyendo === i ? ' is-active' : ''}`}
+                      onClick={() => {
+                        if (mensajeLeyendo === i) {
+                          detenerVoz();
+                        } else {
+                          hablarTexto(msg.texto, i);
+                        }
+                      }}
+                      aria-pressed={mensajeLeyendo === i}
+                      title={mensajeLeyendo === i ? 'Detener lectura' : 'Escuchar respuesta'}
+                    >
+                      {mensajeLeyendo === i ? <MdStop aria-hidden="true" /> : <MdVolumeUp aria-hidden="true" />}
+                      <span>{mensajeLeyendo === i ? 'Detener' : 'Escuchar'}</span>
+                    </button>
+                  </div>
                 )}
               </div>
 

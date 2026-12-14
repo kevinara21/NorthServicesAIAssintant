@@ -277,6 +277,8 @@ function vencimientoAnterior(fechaVencimiento, diaPago) {
 }
 
 function cicloPagado(pozo, fechaVencimiento, diaPago) {
+  // Monto 0: no hay nada que cobrar, así que no se envían recordatorios.
+  if ((Number(pozo.monto) || 0) <= 0) return true;
   if (pozo.estadoPago !== 'pagado') return false;
   const ultimoPago = fechaComoTexto(pozo.fechaUltimoPago);
   return Boolean(ultimoPago) && ultimoPago > vencimientoAnterior(fechaVencimiento, diaPago);

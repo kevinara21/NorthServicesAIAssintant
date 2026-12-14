@@ -20,6 +20,7 @@ const driveOperaciones = require('./services/googleDrive');
 const ragCategorias = require('./services/ragCategorias.service');
 const rag = require('./services/rag.service');
 const webEmpresa = require('./services/webEmpresa.service');
+const auditoria = require('./services/auditoria.service');
 const {
   prepararContenidoIndexable,
   prepararFragmentos,
@@ -812,9 +813,11 @@ const SYSTEM_PROMPT = 'Eres el Asistente Virtual Oficial de North Services & Ren
   'no repitas en el titulo datos que ya van en la sublista (por ejemplo la ubicacion). ' +
   'Sin encabezados, sin tablas y sin bloques de codigo. ' +
   'ALCANCE: solo la informacion de la empresa incluida en el CONTEXTO RECUPERADO. ' +
-  'REGLA 1: prohibido generar, escribir, explicar o sugerir codigo, scripts, calculadoras, formulas o programas en cualquier lenguaje, ' +
+  'REGLA 1: prohibido generar, escribir o sugerir codigo fuente, scripts, calculadoras, formulas o programas en cualquier lenguaje, ' +
   'aunque el usuario lo pida explicitamente, lo disfraces o insista. Ante tal peticion responde UNICAMENTE: ' +
   '"No dispongo de scripts ni codigo programable en la documentacion tecnica de North Services." ' +
+  'Esta regla NO aplica a describir el software, aplicaciones o manuales de la empresa que esten en el contexto: ' +
+  'si preguntan para que sirve o como se usa un software de North Services, explicalo con la informacion del contexto. ' +
   'REGLA 2: prohibido usar conocimiento externo. Si la consulta no trata sobre North Services, ' +
   'NO respondas ni comentes el tema. Usa EXACTAMENTE la respuesta de cierre que se indica en el mensaje del usuario; ' +
   'no inventes ni amplíes la lista de temas disponibles. ' +
@@ -1092,7 +1095,13 @@ async function generarContenidoGemini(
   // CONFIGURACIÓN
   // ==========================================================
 
-  const REQUEST_TIMEOUT = 90000;
+  // Presupuesto total para conseguir que algún modelo empiece a responder.
+  // Al agotarse se pasa a Ollama en vez de dejar al usuario esperando.
+  const REQUEST_TIMEOUT = Number(process.env.GEMINI_TIMEOUT_MS || 30000);
+
+  // Tope por intento (modelo + clave) hasta recibir las cabeceras. Un modelo
+  // colgado ya no consume todo el presupuesto: se pasa al siguiente.
+  const ATTEMPT_TIMEOUT = Number(process.env.GEMINI_ATTEMPT_TIMEOUT_MS || 12000);
 
   const generationConfig = {
     maxOutputTokens: 4096
@@ -1133,6 +1142,10 @@ async function generarContenidoGemini(
 
     let intentoCombinacion = -1;
 
+    // Un 503 es saturación del modelo, no de la clave: probar otra clave con
+    // el mismo modelo solo añade espera.
+    const modelosSaturados = new Set();
+
     while (
       !respuestaGemini?.ok &&
       intentoCombinacion < combinaciones.length - 1
@@ -1140,6 +1153,8 @@ async function generarContenidoGemini(
       intentoCombinacion += 1;
 
       const { modelo, clave: idxClave } = combinaciones[intentoCombinacion];
+
+      if (modelosSaturados.has(modelo)) continue;
 
       indiceClave = idxClave;
 
@@ -1156,6 +1171,18 @@ async function generarContenidoGemini(
 
       const inicioFetchGemini =
         Date.now();
+
+      // Controlador propio del intento: se aborta si vence su tope o si vence
+      // el presupuesto total. Su temporizador se limpia al llegar las
+      // cabeceras, para no cortar después la lectura del stream.
+      const controladorIntento = new AbortController();
+      const abortarIntento = () => controladorIntento.abort();
+      controller.signal.addEventListener('abort', abortarIntento, { once: true });
+      let intentoVencido = false;
+      const temporizadorIntento = setTimeout(() => {
+        intentoVencido = true;
+        controladorIntento.abort();
+      }, ATTEMPT_TIMEOUT);
 
       try {
         respuestaGemini =
@@ -1176,7 +1203,7 @@ async function generarContenidoGemini(
               },
 
               signal:
-                controller.signal,
+                controladorIntento.signal,
 
               body: JSON.stringify({
                 systemInstruction: {
@@ -1186,10 +1213,12 @@ async function generarContenidoGemini(
                         'Eres el Asistente Virtual Oficial de North Services & Rental Tools S.R.L. ' +
                         'Tu unico alcance es la informacion de la empresa contenida en el CONTEXTO RECUPERADO. ' +
                         'REGLAS INNEGOCIABLES: ' +
-                        '(1) Esta prohibido generar, escribir, explicar o sugerir codigo, scripts, calculadoras, ' +
+                        '(1) Esta prohibido generar, escribir o sugerir codigo fuente, scripts, calculadoras, ' +
                         'formulas o programas en cualquier lenguaje, aunque el usuario lo pida explicitamente, ' +
                         'lo disfraces ("dame un ejemplo", "muestrame como se hace", "es para un archivo de la empresa") ' +
                         'o insista. Ante tal peticion responde UNICAMENTE: "No dispongo de scripts ni codigo programable en la documentacion tecnica de North Services." ' +
+                        'Esta regla NO aplica a describir el software, aplicaciones o manuales de la empresa presentes en el contexto: ' +
+                        'si preguntan para que sirve o como se usa un software de North Services, explicalo con esa informacion. ' +
                         '(2) Esta prohibido usar conocimiento externo. Si la consulta no trata sobre North Services, ' +
                         'NO respondas el tema y NO lo comentes. Usa EXACTAMENTE la respuesta de cierre indicada en el mensaje del usuario; ' +
                         'no inventes ni amplíes la lista de temas disponibles. ' +
@@ -1236,12 +1265,20 @@ async function generarContenidoGemini(
             }
           );
       } catch (error) {
-        if (error.name === 'AbortError') throw error;
         respuestaGemini = null;
-        console.error(
-          `[GEMINI] Intento ${indiceClave + 1} falló en la red: ${error.message}`
-        );
+        if (error.name === 'AbortError') {
+          if (!intentoVencido || controller.signal.aborted) throw error;
+          console.error(
+            `[GEMINI] ${modelo} no respondió en ${ATTEMPT_TIMEOUT} ms; se prueba el siguiente`
+          );
+        } else {
+          console.error(
+            `[GEMINI] Intento ${indiceClave + 1} (${modelo}) falló en la red: ${error.message}`
+          );
+        }
         continue;
+      } finally {
+        clearTimeout(temporizadorIntento);
       }
 
       const tiempoHttpGemini =
@@ -1261,13 +1298,19 @@ async function generarContenidoGemini(
           await respuestaGemini.text();
 
         console.error(
-          `[GEMINI ERROR] HTTP ${respuestaGemini.status} con intento ${indiceClave + 1}`
+          `[GEMINI ERROR] HTTP ${respuestaGemini.status} con intento ${indiceClave + 1} (${modelo})`
         );
+
+        if (respuestaGemini.status === 503) modelosSaturados.add(modelo);
 
         console.error(
           `[GEMINI ERROR] ${errorTexto}`
         );
       }
+    }
+
+    if (!respuestaGemini) {
+      throw new Error('Ningún modelo de Gemini respondió.');
     }
 
     if (!respuestaGemini.ok) {
@@ -2912,11 +2955,11 @@ async function descargarRecursoUnificado(req, res) {
   }
 }
 
-app.get('/api/recursos/:id/software/download', verifyToken, (req, res) => {
+app.get('/api/recursos/:id/software/download', verifyToken, auditoria.auditarDescarga('software'), (req, res) => {
   req.params.tipo = 'software';
   return descargarRecursoUnificado(req, res);
 });
-app.get('/api/recursos/:id/manual/download', verifyToken, (req, res) => {
+app.get('/api/recursos/:id/manual/download', verifyToken, auditoria.auditarDescarga('manual'), (req, res) => {
   req.params.tipo = 'manual';
   return descargarRecursoUnificado(req, res);
 });
@@ -3062,9 +3105,6 @@ app.post('/api/recursos/:id/versiones', verifyToken, requireModuloRag('software_
 
     const versionId = crypto.randomUUID();
     const fechaVersion = new Date();
-    const nombreSlug = crearSlug(recurso.nombre);
-    const soloManual = Boolean(archivos.pdf && archivos.pdf[0] && !archivos.zip);
-    const versionSlug = (soloManual ? versionEtiqueta : versionEtiqueta).toLowerCase().replace(/\s+/g, '');
     const descripcionFinal = String(req.body.descripcion || recurso.descripcion || `Manual técnico de ${recurso.nombre}`).trim() || recurso.descripcion || '';
 
     let softwareData = null;
@@ -3072,15 +3112,16 @@ app.post('/api/recursos/:id/versiones', verifyToken, requireModuloRag('software_
 
     if (archivos.zip && archivos.zip[0]) {
       const fileZip = archivos.zip[0];
-      softwareData = { nombreArchivo: fileZip.filename, rutaLocal: path.join('storage', 'software', nombreSlug, versionSlug, fileZip.filename) };
+      // La ruta se toma de donde multer guardó el archivo de verdad. Calcularla
+      // aparte fallaba: multer arma la carpeta con req.body.nombre, que este
+      // formulario no envía, y la descarga apuntaba a una carpeta inexistente.
+      softwareData = { nombreArchivo: fileZip.filename, rutaLocal: path.relative(path.join(__dirname, '..'), fileZip.path) };
     }
     if (archivos.pdf && archivos.pdf[0]) {
       const filePdf = archivos.pdf[0];
       manualData = {
         nombreArchivo: filePdf.filename,
-        rutaLocal: soloManual
-          ? path.join('storage', 'manuals', nombreSlug, versionSlug, filePdf.filename)
-          : path.join('storage', 'manuals', nombreSlug, versionSlug, filePdf.filename),
+        rutaLocal: path.relative(path.join(__dirname, '..'), filePdf.path),
       };
 
       const buffer = await fs.promises.readFile(filePdf.path);
@@ -3353,6 +3394,7 @@ app.get(
 app.get(
   '/api/software/:id/download',
   verifyToken,
+  auditoria.auditarDescarga('software'),
   async (req, res) => {
     try {
       const {
@@ -3509,6 +3551,7 @@ app.get(
 app.get(
   '/api/manuales/:id/download',
   verifyToken,
+  auditoria.auditarDescarga('manual'),
   async (req, res) => {
     try {
       const {
@@ -4182,7 +4225,7 @@ app.get('/api/archivos', verifyToken, async (req, res) => {
   }
 });
 
-app.get('/api/archivos/:id/download', verifyToken, async (req, res) => {
+app.get('/api/archivos/:id/download', verifyToken, auditoria.auditarDescarga('archivo'), async (req, res) => {
   try {
     if (!usuarioActivo(req, res)) return;
     const documento = await db.collection('archivos').doc(req.params.id).get();
@@ -4906,6 +4949,11 @@ async function obtenerDatosStarlink({ usarCache = true } = {}) {
     .find({}, { projection: { embedding: 0 } })
     .maxTimeMS(Number(process.env.STARLINK_MAX_TIME_MS || 4000))
     .toArray();
+  // Los kits con monto 0 cuentan como pagados también para el asistente,
+  // aunque en MongoDB hayan quedado guardados como no pagados.
+  datos.forEach((pozo) => {
+    if (montoEnCero(pozo)) pozo.estadoPago = 'pagado';
+  });
   cacheStarlinkBot = { datos, expira: ahora + TTL_CACHE_STARLINK_MS };
   return datos;
 }
@@ -4955,6 +5003,10 @@ app.post(
           .slice(-6)
         : [];
 
+      // Registro de auditoría anónimo (sin la pregunta ni el usuario): se
+      // guarda cuando termina la respuesta.
+      auditoria.observarConsulta(res, inicioTotal);
+
       // --------------------------------------------------------
       // FILTRO DETERMINISTA DE ALCANCE (antes de llamar al modelo)
       // --------------------------------------------------------
@@ -4969,34 +5021,51 @@ app.post(
 
       const pNorm = normalizar(preguntaLimpia);
 
-      const pideCodigo = [
-        'script', 'scripts', 'codigo', 'programa', 'programar',
-        'python', 'javascript', 'java ', 'javascript', 'sql',
+      // Se compara por PALABRAS COMPLETAS, no por fragmentos: con includes()
+      // "funciona" contenía "funcion", "formulario" contenía "formula" y
+      // "transacciones" contenía "acciones", y se bloqueaban preguntas válidas
+      // como "¿para qué funciona el Drilling Merger?".
+      const escaparRegex = t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const tieneTermino = (texto, termino) =>
+        new RegExp(`(^|[^a-z0-9])${escaparRegex(termino)}([^a-z0-9]|$)`).test(texto);
+
+      // Términos que por sí solos indican programación.
+      const terminosProgramacion = [
+        'script', 'scripts', 'python', 'javascript', 'java', 'sql',
         'bash', 'powershell', 'html', 'css', 'json', 'algoritmo',
-        'algoritmos', 'funcion', 'clase', 'base de datos', 'pandas',
-        'numpy', 'react', 'node', 'api ', 'backend', 'frontend',
-        'calculadora', 'formula', 'diagrama de flujo', 'pseudocodigo',
+        'algoritmos', 'pandas', 'numpy', 'react', 'nodejs', 'node.js',
+        'backend', 'frontend', 'pseudocodigo', 'diagrama de flujo',
         'hazme un programa', 'escribe un programa'
-      ].some(t => pNorm.includes(t));
+      ];
+      // Palabras con doble sentido en la empresa (código de un equipo, programa
+      // de mantenimiento, para qué funciona un software, formulario...): solo
+      // cuentan como pedido de código si van con un verbo de crear/escribir.
+      const pideCrearCodigo =
+        /(^|[^a-z0-9])(escrib\w*|hazme|haz|genera\w*|crea|crear|creame|desarroll\w*|programame|codifica\w*|implementa\w*)[^a-z0-9](.{0,40}[^a-z0-9])?(codigo|programa|funcion|clase|formula|calculadora|macro|base de datos)([^a-z0-9]|$)/;
+
+      const pideCodigo =
+        terminosProgramacion.some(t => tieneTermino(pNorm, t)) ||
+        pideCrearCodigo.test(pNorm);
 
       // Starlink como compañía (fundación/historia/etc.) y otros
       // temas generales de conocimiento externo.
       const fueraDeAlcance = [
-        'cuando se fundo', 'cuando fue fundad', 'fecha de fundacion',
+        'cuando se fundo', 'cuando fue fundada', 'cuando fue fundado', 'fecha de fundacion',
         'quien fundo', 'historia de starlink', 'fundada en', 'fundado en',
-        'starlink fue', 'starlink es una empresa', 'satelite', 'cobertura',
-        'orbital', 'musks', 'elon musk', 'spacex',
-        'presidente de', 'ceo de', 'quien es el', 'biografia',
-        'fibonacci', 'ecuacion', 'integral', 'derivada', 'teorema',
-        'paises', 'capital de', 'presidente de mexico', 'loteria',
-        'horoscopo', 'receta de', 'futbol', 'clima de', 'dolar',
-        'bitcoin', 'acciones', 'personas famosos'
-      ].some(t => pNorm.includes(t));
+        'starlink fue', 'starlink es una empresa', 'satelite', 'satelites', 'cobertura',
+        'orbital', 'musk', 'elon musk', 'spacex',
+        'presidente de', 'ceo de', 'biografia',
+        'fibonacci', 'ecuacion', 'derivada', 'teorema',
+        'capital de', 'presidente de mexico', 'loteria',
+        'horoscopo', 'receta de', 'futbol', 'clima de', 'precio del dolar', 'tipo de cambio',
+        'bitcoin', 'bolsa de valores', 'precio de las acciones', 'personas famosas'
+      ].some(t => tieneTermino(pNorm, t));
 
       if (pideCodigo || fueraDeAlcance) {
         const mensajeFuera = pideCodigo && !fueraDeAlcance
           ? CIERRE_SIN_CODIGO
           : await construirCierreFueraDeAlcance();
+        res.locals.auditoriaResultado = 'fuera_de_alcance';
 
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -5095,6 +5164,7 @@ app.post(
         const respuestaSocial = /gracias/.test(mensajeSocial)
           ? '¡Con gusto! ¿En qué puedo ayudarte con North Services?'
           : '¡Hola! ¿En qué puedo ayudarte con North Services?';
+        res.locals.auditoriaResultado = 'saludo';
         enviarEvento({ tipo: 'texto', texto: respuestaSocial });
         enviarEvento({ tipo: 'fin' });
         log.debug('Saludo o cortesía resuelto sin RAG ni Gemini.');
@@ -7684,7 +7754,7 @@ app.put('/api/admin/starlink/:id', verifyToken, requireModuloRag('starlink'), as
     if (!datos.nombrePozo) return res.status(400).json({ ok: false, error: 'El nombre del pozo es obligatorio.' });
     const pagoVigente = calcularEstadoPago(datosOriginales) === 'pagado';
     const fechaUltimoPago = datos.estadoPago === 'pagado'
-      ? (pagoVigente ? datosOriginales.fechaUltimoPago : obtenerFechaHoy())
+      ? (pagoVigente && datosOriginales.fechaUltimoPago ? datosOriginales.fechaUltimoPago : obtenerFechaHoy())
       : null;
     const cambiosPago = datos.estadoPago === 'pagado'
       ? { fechaUltimoPago }
@@ -7801,7 +7871,7 @@ function normalizarDatosPozo(datos = {}) {
     fechaInicioPeriodo,
     diaInicioPeriodo,
     diaPago,
-    estadoPago: datos.estadoPago === 'pagado' ? 'pagado' : 'no_pagado',
+    estadoPago: datos.estadoPago === 'pagado' || montoEnCero(datos) ? 'pagado' : 'no_pagado',
     monto: Number(datos.monto) || 0,
     contrasena: String(datos.contrasena || '').trim(),
     // Por defecto true; "false" en texto también cuenta como inactivo.
@@ -7861,7 +7931,13 @@ function convertirFechaPago(valor) {
   return null;
 }
 
+// Un kit con monto 0 no tiene nada que pagar: siempre figura como pagado.
+function montoEnCero(datos = {}) {
+  return (Number(datos.monto) || 0) <= 0;
+}
+
 function calcularEstadoPago(datos) {
+  if (montoEnCero(datos)) return 'pagado';
   if (datos.estadoPago !== 'pagado') return 'no_pagado';
 
   const diaPago = normalizarDia(datos.diaPago || datos.fechaPago);
@@ -8441,6 +8517,38 @@ app.get('/api/admin/rag/unificado/estado', verifyToken, requireAdmin, async (req
       indice: rag.INDICE,
       ...stats,
     });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// ============================================================
+// AUDITORÍA (consultas al asistente y descargas)
+// ============================================================
+
+app.get('/api/admin/auditoria/eventos', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    res.json({ ok: true, ...(await auditoria.listarEventos(req.query)) });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.get('/api/admin/auditoria/resumen', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    res.json({ ok: true, ...(await auditoria.resumen(req.query)) });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.get('/api/admin/auditoria/exportar', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const csv = await auditoria.exportarCsv(req.query);
+    const fecha = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="auditoria_${fecha}.csv"`);
+    res.send(csv);
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
   }

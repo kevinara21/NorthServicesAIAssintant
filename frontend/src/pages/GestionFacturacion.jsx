@@ -432,7 +432,6 @@ export default function GestionFacturacion({ token }) {
             // Un monto en cero no es un dato faltante: se muestra siempre para
             // que todas las filas muestren la misma información.
             const monto = Number(pozo.monto || 0);
-            const sinMonto = monto <= 0;
 
             return (
             <tr
@@ -459,8 +458,13 @@ export default function GestionFacturacion({ token }) {
               </td>
               <td data-label="Pago">
                 <div className="billing-celda">
-                  <span className={`billing-status ${pozo.estadoPago}`}>{pozo.estadoPago === 'pagado' ? 'Pagado' : 'No pagado'}</span>
-                  <small className={sinMonto ? 'billing-monto-cero' : undefined}>Monto: S/ {monto.toFixed(2)}</small>
+                  {/* El color del monto indica el estado: verde pagado, rojo pendiente. */}
+                  <span
+                    className={`billing-status ${pozo.estadoPago}`}
+                    title={pozo.estadoPago === 'pagado' ? 'Pagado' : 'No pagado'}
+                  >
+                    S/ {monto.toFixed(2)}
+                  </span>
                   {pozo.fechaUltimoPago && <small>Último pago: {pozo.fechaUltimoPago}</small>}
                 </div>
               </td>

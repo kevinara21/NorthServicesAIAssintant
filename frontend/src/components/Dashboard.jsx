@@ -18,6 +18,7 @@ import {
   FiTrash2,
   FiShield,
   FiInfo,
+  FiActivity,
 } from 'react-icons/fi';
 import { FaRobot } from 'react-icons/fa';
 import { apiFetch } from '../services/api';
@@ -38,6 +39,7 @@ const Archivos = lazy(() => import('./Archivos'));
 const MonitoreoPozos = lazy(() => import('./MonitoreoPozos'));
 const Papelera = lazy(() => import('../pages/Papelera'));
 const InformacionSistema = lazy(() => import('../pages/InformacionSistema'));
+const GestionAuditoria = lazy(() => import('../pages/GestionAuditoria'));
 
 const cargandoVista = <div className="dashboard-view-loading">Cargando…</div>;
 
@@ -171,6 +173,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
     { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de las cuentas.' },
     { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield, desc: 'Categorías, permisos y sincronización.' },
     ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales.' }] : []),
+    { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas y descargas registradas.' },
   ];
 
   const accesosAdmin = [
@@ -178,6 +181,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
     { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de las cuentas.' },
     { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield, desc: 'Categorías, permisos y sincronización de la IA.' },
     ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales Starlink.' }] : []),
+    { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas al asistente y descargas registradas.' },
   ];
 
   // Módulos que un rol NO administrador puede gestionar cuando el
@@ -208,6 +212,9 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
         : <section><h1>Publicar recursos</h1><p>Solo los administradores pueden publicar nuevos recursos de software y manuales.</p></section>;
       case 'usuarios': return <GestionUsuarios token={token} uid={usuario?.uid} />;
       case 'conocimiento': return <GestionConocimiento token={token} />;
+      case 'auditoria': return esAdministrador
+        ? <GestionAuditoria token={token} />
+        : <section><h1>Auditoría</h1><p>Solo los administradores pueden consultar el registro de auditoría.</p></section>;
       case 'facturacion': return (esAdministrador || puedeUsarStarlink)
         ? <GestionFacturacion token={token} />
         : <section><h1>Starlink</h1><p>Tu rol no tiene acceso a este módulo. Comunícate con el administrador si necesitas habilitarlo.</p></section>;
