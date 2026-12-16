@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FiAlertTriangle, FiCheck, FiCheckCircle, FiDatabase, FiEdit2, FiRefreshCw, FiShield, FiTrash2, FiX } from 'react-icons/fi';
-import { apiFetch, API_URL } from '../services/api';
+import { apiFetch, API_URL, apiJson } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 import OilLoader from '../components/common/OilLoader';
 
@@ -75,9 +75,7 @@ export default function GestionConocimiento({ token }) {
   const cargar = useCallback(async () => {
     try {
       setCargando(true);
-      const respuesta = await apiFetch('/api/admin/rag/permisos', { headers: { Authorization: `Bearer ${token}` } });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo cargar la configuración.');
+      const data = await apiJson('/api/admin/rag/permisos', { token, mensajeError: 'No se pudo cargar la configuración.' });
       setCategorias(data.categorias || []);
       setRoles(data.roles || []);
 
@@ -144,12 +142,7 @@ export default function GestionConocimiento({ token }) {
     setAvisoWeb(null);
 
     try {
-      const respuesta = await fetch(`${API_URL}/api/admin/web-empresa/actualizar`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const datos = await respuesta.json();
-      if (!respuesta.ok) throw new Error(datos.error || 'No se pudo iniciar la actualización.');
+      const datos = await apiJson('/api/admin/web-empresa/actualizar', { method: 'POST', token, mensajeError: 'No se pudo iniciar la actualización.' });
 
       setAvisoWeb({ tipo: 'info', texto: datos.mensaje || 'Actualizando la información de la página…' });
       sondearEstadoWeb();
@@ -208,13 +201,7 @@ export default function GestionConocimiento({ token }) {
     const nuevoValor = !driveHabilitado;
     setGuardandoDrive(true);
     try {
-      const respuesta = await apiFetch('/api/admin/drive', {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ habilitado: nuevoValor }),
-      });
-      const datos = await respuesta.json();
-      if (!respuesta.ok) throw new Error(datos.error || 'No se pudo cambiar Google Drive.');
+      const datos = await apiJson('/api/admin/drive', { method: 'PUT', token, cuerpo: { habilitado: nuevoValor }, mensajeError: 'No se pudo cambiar Google Drive.' });
       setDriveHabilitado(datos.habilitado);
       notificarExito(datos.habilitado
         ? 'Google Drive habilitado para todos los usuarios.'
@@ -233,13 +220,7 @@ export default function GestionConocimiento({ token }) {
     const nuevoValor = !webHabilitada;
     setGuardandoWeb(true);
     try {
-      const respuesta = await apiFetch('/api/admin/web-empresa', {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ habilitado: nuevoValor }),
-      });
-      const datos = await respuesta.json();
-      if (!respuesta.ok) throw new Error(datos.error || 'No se pudo cambiar la página web.');
+      const datos = await apiJson('/api/admin/web-empresa', { method: 'PUT', token, cuerpo: { habilitado: nuevoValor }, mensajeError: 'No se pudo cambiar la página web.' });
       setEstadoWeb((actual) => ({ ...(actual || {}), habilitada: datos.habilitado }));
       notificarExito(datos.habilitado
         ? 'El asistente vuelve a consultar la página web para todos los usuarios.'
@@ -370,16 +351,15 @@ export default function GestionConocimiento({ token }) {
       // que quedó abierta antes de que una categoría pasara a estar
       // administrada por el sistema no intenta volver a guardarla.
       const conocidas = new Set(categorias.map((categoria) => categoria.id));
-      const respuesta = await apiFetch(`/api/admin/rag/permisos/${encodeURIComponent(rol.clave)}`, {
+      const data = await apiJson(`/api/admin/rag/permisos/${encodeURIComponent(rol.clave)}`, {
         method: 'PUT',
-        headers: cabeceras,
-        body: JSON.stringify({
+        token,
+        cuerpo: ({
           ...configuracion,
-          categorias: (configuracion.categorias || []).filter((id) => conocidas.has(id)),
+        categorias: (configuracion.categorias || []).filter((id) => conocidas.has(id)),
         }),
+        mensajeError: 'No se pudo guardar.',
       });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo guardar.');
       sincronizarRol(rol.clave, data.permisos);
       notificarExito(data.mensaje || 'Permisos actualizados.', { titulo: 'Permisos guardados' });
     } catch (error) {
@@ -401,13 +381,12 @@ export default function GestionConocimiento({ token }) {
     try {
       // Se envía el nombre visible para que los mensajes de error del backend
       // sean legibles; la clave normalizada sigue usándose para el estado local.
-      const respuesta = await apiFetch(`/api/admin/rag/permisos/${encodeURIComponent(rolPorEliminar.rol)}`, {
+      const data = await apiJson(`/api/admin/rag/permisos/${encodeURIComponent(rolPorEliminar.rol)}`, {
         method: 'DELETE',
-        headers: cabeceras,
-        body: JSON.stringify(usuarios > 0 ? { migrarA: rolMigrarA } : {}),
+        token,
+        cuerpo: (usuarios > 0 ? { migrarA: rolMigrarA } : {}),
+        mensajeError: 'No se pudo eliminar el rol.',
       });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo eliminar el rol.');
 
       const migrados = Number(data.migrados || 0);
       const destinoClave = normalizarClaveLocal(data.migrarA || rolMigrarA);
@@ -436,13 +415,7 @@ export default function GestionConocimiento({ token }) {
 const alternarActiva = async (categoria) => {
     setGuardandoEstado(categoria.id);
     try {
-      const respuesta = await apiFetch(`/api/admin/rag/categorias/${encodeURIComponent(categoria.id)}`, {
-        method: 'PUT',
-        headers: cabeceras,
-        body: JSON.stringify({ activa: !categoria.activa }),
-      });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo actualizar la categoría.');
+      const data = await apiJson(`/api/admin/rag/categorias/${encodeURIComponent(categoria.id)}`, { method: 'PUT', token, cuerpo: { activa: !categoria.activa }, mensajeError: 'No se pudo actualizar la categoría.' });
 
       // Solo se refresca esa fila; el resto del panel no se toca. El conteo de
       // archivos puede haber cambiado (al vaciarse una papelera), así que se

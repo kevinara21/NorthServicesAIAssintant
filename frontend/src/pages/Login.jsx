@@ -285,7 +285,6 @@ function Login({ onLoginSuccess }) {
           {vista === 'registro' && (
             <Register
               alVolverAlLogin={() => cambiarVista('login')}
-              dentroDeAuthCard={true}
             />
           )}
 

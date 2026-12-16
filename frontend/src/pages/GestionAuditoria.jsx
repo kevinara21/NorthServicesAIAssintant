@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { FaFilePdf } from 'react-icons/fa';
 import { PiMicrosoftExcelLogoFill } from 'react-icons/pi';
-import { FiActivity, FiClock, FiLock, FiDownloadCloud, FiMessageSquare, FiRefreshCw, FiSearch, FiThumbsDown, FiThumbsUp, FiTrendingUp } from 'react-icons/fi';
+import { FiActivity, FiClock, FiInfo, FiLock, FiDownloadCloud, FiMessageSquare, FiRefreshCw, FiSearch, FiThumbsDown, FiThumbsUp, FiTrendingUp } from 'react-icons/fi';
 import { apiFetch, apiJson } from '../services/api';
+import { useNotification } from '../context/NotificationContext';
 import OilLoader from '../components/common/OilLoader';
 import GraficaUsoAuditoria from '../components/GraficaUsoAuditoria';
 import SugerenciasAuditoria from '../components/SugerenciasAuditoria';
@@ -66,14 +67,42 @@ const RECURSOS = {
   archivo: 'Archivo',
 };
 
-const AGRUPACIONES = [
-  { id: 'hora', etiqueta: 'Hora' },
-  { id: 'dia', etiqueta: 'Día' },
-  { id: 'semana', etiqueta: 'Semana' },
-  { id: 'mes', etiqueta: 'Mes' },
-];
-
 const hoyEnLima = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Lima' });
+
+// Fecha YYYY-MM-DD desplazada `dias` días (cálculo en UTC: sin saltos por zona).
+function sumarDias(fecha, dias) {
+  const d = new Date(`${fecha}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + dias);
+  return d.toISOString().slice(0, 10);
+}
+
+// Periodos de la parte superior. Cada uno fija el rango Desde/Hasta (que
+// filtra TODA la pantalla: tarjetas, calidad, rankings y actividad) y la
+// agrupación de la gráfica.
+const PERIODOS = [
+  { id: 'hora', etiqueta: 'Hora', ayuda: 'Hoy, hora por hora', rango: (hoy) => ({ desde: hoy, hasta: hoy }) },
+  { id: 'dia', etiqueta: 'Día', ayuda: 'Últimos 30 días, día por día', rango: (hoy) => ({ desde: sumarDias(hoy, -29), hasta: hoy }) },
+  {
+    id: 'semana',
+    etiqueta: 'Semana',
+    ayuda: 'Últimas 12 semanas, semana por semana',
+    rango: (hoy) => {
+      const diaSemana = (new Date(`${hoy}T00:00:00Z`).getUTCDay() + 6) % 7; // 0 = lunes
+      return { desde: sumarDias(hoy, -diaSemana - 77), hasta: hoy };
+    },
+  },
+  {
+    id: 'mes',
+    etiqueta: 'Mes',
+    ayuda: 'Últimos 12 meses, mes por mes',
+    rango: (hoy) => {
+      const d = new Date(`${hoy.slice(0, 7)}-01T00:00:00Z`);
+      d.setUTCMonth(d.getUTCMonth() - 11);
+      return { desde: d.toISOString().slice(0, 10), hasta: hoy };
+    },
+  },
+  { id: 'todo', etiqueta: 'Todo', ayuda: 'Toda la actividad registrada', rango: () => ({ desde: '', hasta: '' }) },
+];
 
 // Días que abarca el rango filtrado (null si no hay fecha de inicio).
 function diasDelRango({ desde, hasta }) {
@@ -106,18 +135,21 @@ function UsoAuditoria({ token }) {
   const [filtros, setFiltros] = useState({ desde: '', hasta: '', tipo: '', valoracion: '', q: '' });
   const [aplicados, setAplicados] = useState({ desde: '', hasta: '', tipo: '', valoracion: '', q: '' });
   const [pagina, setPagina] = useState(1);
-  const [agrupacion, setAgrupacion] = useState('auto');
+  // Periodo elegido arriba; 'personalizado' cuando se usan Desde/Hasta a mano.
+  const [periodo, setPeriodo] = useState('todo');
   const [resumen, setResumen] = useState(null);
   const [listado, setListado] = useState({ eventos: [], total: 0, paginas: 1 });
   const [cargando, setCargando] = useState(true);
   const [actualizando, setActualizando] = useState(false);
   const [exportando, setExportando] = useState('');
   const [error, setError] = useState('');
+  const [actualizadoEn, setActualizadoEn] = useState(null);
+  const { notificarExito } = useNotification();
 
-  const diasRango = diasDelRango(aplicados);
-  const horaDisponible = diasRango !== null && diasRango > 0 && diasRango <= 7;
-  const elegida = agrupacion === 'hora' && !horaDisponible ? 'auto' : agrupacion;
-  const agruparEfectivo = elegida === 'auto' ? agrupacionAutomatica(diasRango) : elegida;
+  const agruparEfectivo = ['hora', 'dia', 'semana', 'mes'].includes(periodo)
+    ? periodo
+    : agrupacionAutomatica(diasDelRango(aplicados));
+  const periodoActual = PERIODOS.find(({ id }) => id === periodo);
 
   const consulta = useCallback((extra = {}) => {
     const parametros = new URLSearchParams();
@@ -127,33 +159,58 @@ function UsoAuditoria({ token }) {
     return parametros.toString();
   }, [aplicados]);
 
-  const cargar = useCallback(async () => {
-    const cabeceras = { headers: { Authorization: `Bearer ${token}` } };
+  // `manual`: lo pidió el botón Actualizar. Entonces el ícono gira al menos
+  // medio segundo y sale un aviso; antes la recarga tardaba una fracción de
+  // segundo, nada cambiaba en pantalla si no hubo actividad nueva y parecía
+  // que el botón no hacía nada.
+  const cargar = useCallback(async ({ manual = false } = {}) => {
+    // no-store: siempre datos frescos del servidor, nunca la copia del navegador.
+    const opciones = { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' };
+    const inicio = Date.now();
     setActualizando(true);
     setError('');
     try {
       const [datosResumen, datosEventos] = await Promise.all([
-        apiJson(`/api/admin/auditoria/resumen?${consulta({ agrupar: agruparEfectivo })}`, cabeceras),
-        apiJson(`/api/admin/auditoria/eventos?${consulta({ pagina, limite: 25 })}`, cabeceras),
+        apiJson(`/api/admin/auditoria/resumen?${consulta({ agrupar: agruparEfectivo })}`, opciones),
+        apiJson(`/api/admin/auditoria/eventos?${consulta({ pagina, limite: 25 })}`, opciones),
       ]);
+      if (manual) {
+        const espera = 500 - (Date.now() - inicio);
+        if (espera > 0) await new Promise((resolver) => setTimeout(resolver, espera));
+      }
       setResumen(datosResumen);
       setListado(datosEventos);
+      setActualizadoEn(new Date());
+      if (manual) notificarExito('Datos de auditoría actualizados.', { titulo: 'Auditoría', duracion: 2500 });
     } catch (err) {
       setError(err.message || 'No se pudo cargar el registro de auditoría.');
     } finally {
       setCargando(false);
       setActualizando(false);
     }
-  }, [token, consulta, pagina, agruparEfectivo]);
+  }, [token, consulta, pagina, agruparEfectivo, notificarExito]);
 
   useEffect(() => {
     cargar();
   }, [cargar]);
 
+  const elegirPeriodo = (id) => {
+    const { rango } = PERIODOS.find((p) => p.id === id);
+    const fechas = rango(hoyEnLima());
+    setPeriodo(id);
+    setPagina(1);
+    setFiltros((actuales) => ({ ...actuales, ...fechas }));
+    setAplicados((actuales) => ({ ...actuales, ...fechas }));
+  };
+
   const aplicarFiltros = (evento) => {
     evento.preventDefault();
     setPagina(1);
-    setAgrupacion('auto');
+    // Si se cambiaron las fechas a mano, el rango ya no es el del periodo.
+    const fechasPeriodo = periodoActual?.rango(hoyEnLima());
+    if (!fechasPeriodo || fechasPeriodo.desde !== filtros.desde || fechasPeriodo.hasta !== filtros.hasta) {
+      setPeriodo(filtros.desde || filtros.hasta ? 'personalizado' : 'todo');
+    }
     setAplicados({ ...filtros });
   };
 
@@ -161,16 +218,16 @@ function UsoAuditoria({ token }) {
     const vacio = { desde: '', hasta: '', tipo: '', valoracion: '', q: '' };
     setFiltros(vacio);
     setPagina(1);
-    setAgrupacion('auto');
+    setPeriodo('todo');
     setAplicados(vacio);
   };
 
-  // Reporte PDF o Excel con los mismos filtros y agrupación de la pantalla.
+  // Reporte PDF o Excel con el mismo periodo, filtros y agrupación de la pantalla.
   const exportar = async (formato) => {
     setExportando(formato);
     setError('');
     try {
-      const respuesta = await apiFetch(`/api/admin/auditoria/reporte/${formato}?${consulta({ agrupar: agruparEfectivo })}`, {
+      const respuesta = await apiFetch(`/api/admin/auditoria/reporte/${formato}?${consulta({ agrupar: agruparEfectivo, periodo: PERIODOS.some(({ id }) => id === periodo) ? periodo : '' })}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!respuesta.ok) {
@@ -198,10 +255,87 @@ function UsoAuditoria({ token }) {
 
   if (cargando) return <OilLoader label="Cargando auditoría" inline />;
 
-  const meses = resumen?.porMes || [];
-  const promedioMensual = meses.length
-    ? Math.round(meses.reduce((suma, fila) => suma + fila.consultas, 0) / meses.length)
+  // Promedio de consultas por unidad de la gráfica (hora, día, semana o mes).
+  // Se cuenta desde el primer periodo con actividad: los periodos vacíos de
+  // antes de que existiera el registro bajaban el promedio (21 consultas de
+  // un solo mes daban 1,8 "por mes" al repartirlas en 12 meses).
+  const serie = resumen?.serie || [];
+  const primeraConActividad = serie.findIndex((fila) => fila.consultas + fila.descargas > 0);
+  const periodosPromedio = primeraConActividad === -1 ? [] : serie.slice(primeraConActividad);
+  const consultasPromedio = periodosPromedio.reduce((suma, fila) => suma + fila.consultas, 0);
+  const promedioPorPeriodo = periodosPromedio.length
+    ? Math.round((consultasPromedio / periodosPromedio.length) * 10) / 10
     : 0;
+  const agruparResumen = resumen?.agrupar || agruparEfectivo;
+  const unidadPromedio = { hora: 'hora', dia: 'día', semana: 'semana', mes: 'mes' }[agruparResumen];
+  const unidadesPromedio = { hora: 'horas', dia: 'días', semana: 'semanas', mes: 'meses' }[agruparResumen];
+  const femenino = agruparResumen === 'hora' || agruparResumen === 'semana';
+  const textoPeriodo = periodoActual && periodo !== 'todo'
+    ? periodoActual.ayuda.split(',')[0]
+    : periodo === 'personalizado' ? 'Rango Desde/Hasta elegido' : 'Desde que se activó el registro';
+  const tiempo = resumen?.tiempo || { consultas: 0, sumaMs: 0, promedioMs: resumen?.tiempoPromedioMs || 0, medianaMs: 0, minimoMs: 0, maximoMs: 0 };
+  const totalConsultas = resumen?.totalConsultas ?? 0;
+  const totalDescargas = resumen?.totalDescargas ?? 0;
+  const porResultado = resumen?.porResultado || [];
+  const etiquetaClave = (clave) => {
+    if (!clave) return '';
+    const [anio, mes, dia] = clave.slice(0, 10).split('-');
+    if (agruparResumen === 'hora') return `${clave.slice(11, 13)}:00`;
+    if (agruparResumen === 'mes') return `${mes}/${anio}`;
+    return `${dia}/${mes}${agruparResumen === 'semana' ? ' (semana)' : ''}`;
+  };
+  const plural = (n, uno, varios) => `${n} ${n === 1 ? uno : varios}`;
+
+  // Cada explicación es una lista: qué mide, la fórmula, la fórmula con los
+  // valores reales reemplazados y el resultado. Se muestra al pasar el cursor.
+  const explicaciones = {
+    Consultas: {
+      filas: [
+        ['Periodo', textoPeriodo],
+        ['Fórmula', 'Suma de las preguntas al asistente, por resultado'],
+        ['Aplicada', porResultado.length
+          ? `${porResultado.map((fila) => `${fila.total} ${(RESULTADOS[fila.resultado] || fila.resultado).toLowerCase()}`).join(' + ')} = ${totalConsultas}`
+          : `${totalConsultas}`],
+        ['Resultado', plural(totalConsultas, 'consulta', 'consultas')],
+      ],
+      nota: 'Incluye saludos y preguntas fuera de alcance de todo el personal.',
+    },
+    Descargas: {
+      filas: [
+        ['Periodo', textoPeriodo],
+        ['Fórmula', 'Suma de descargas de software, manuales y archivos'],
+        ['Resultado', plural(totalDescargas, 'descarga', 'descargas')],
+      ],
+      nota: 'Suma las descargas de todo el personal.',
+    },
+    Promedio: periodosPromedio.length
+      ? {
+        filas: [
+          ['Periodo', textoPeriodo],
+          ['Fórmula', `Consultas ÷ ${unidadesPromedio} contadas`],
+          ['Aplicada', `${consultasPromedio} ÷ ${periodosPromedio.length} = ${promedioPorPeriodo}`],
+          [`${unidadesPromedio.charAt(0).toUpperCase()}${unidadesPromedio.slice(1)} contadas`, periodosPromedio.length === 1
+            ? etiquetaClave(periodosPromedio[0].periodo)
+            : `de ${etiquetaClave(periodosPromedio[0].periodo)} a ${etiquetaClave(periodosPromedio[periodosPromedio.length - 1].periodo)} (${periodosPromedio.length})`],
+          ['Resultado', `${promedioPorPeriodo} consultas por ${unidadPromedio}`],
+        ],
+        nota: `Se cuenta desde ${femenino ? 'la primera' : 'el primer'} ${unidadPromedio} con actividad; ${femenino ? 'las' : 'los'} ${unidadesPromedio} sin consultas en medio cuentan como 0.`,
+      }
+      : { filas: [['Periodo', textoPeriodo]], nota: 'Aún no hay consultas en este periodo.' },
+    Tiempo: tiempo.consultas
+      ? {
+        filas: [
+          ['Periodo', textoPeriodo],
+          ['Fórmula', 'Suma de los tiempos de respuesta ÷ respuestas'],
+          ['Aplicada', `${segundos(tiempo.sumaMs)} ÷ ${tiempo.consultas} = ${segundos(tiempo.promedioMs)}`],
+          ['Resultado', `${segundos(tiempo.promedioMs)} de promedio`],
+          ['Mediana', `${segundos(tiempo.medianaMs)} (la mitad tardó menos)`],
+          ['Más rápida / lenta', `${segundos(tiempo.minimoMs)} / ${segundos(tiempo.maximoMs)}`],
+        ],
+        nota: 'Solo respuestas reales (con o sin fuentes); no cuenta saludos, fuera de alcance ni errores. Unas pocas respuestas lentas suben mucho el promedio; la mediana muestra el tiempo típico.',
+      }
+      : { filas: [['Periodo', textoPeriodo]], nota: 'Aún no hay respuestas en este periodo.' },
+  };
   const sinActividad = (resumen?.totalConsultas ?? 0) + (resumen?.totalDescargas ?? 0) === 0;
   const hayFiltros = Object.values(aplicados).some((valor) => valor !== '');
   const valoraciones = resumen?.valoraciones || { likes: 0, dislikes: 0, motivos: [], fuentesDislike: [] };
@@ -217,9 +351,12 @@ function UsoAuditoria({ token }) {
           <p className="auditoria__privacidad"><FiLock aria-hidden="true" /> Registro anónimo: no se guardan las preguntas ni quién consultó o descargó.</p>
         </div>
         <div className="auditoria__acciones">
-          <button type="button" className="auditoria__boton auditoria__boton--suave" onClick={cargar} disabled={actualizando}>
+          <button type="button" className="auditoria__boton auditoria__boton--suave" onClick={() => cargar({ manual: true })}
+            disabled={actualizando}
+            title={actualizadoEn ? `Última actualización: ${actualizadoEn.toLocaleTimeString('es-PE')}` : undefined}
+          >
             <FiRefreshCw aria-hidden="true" className={actualizando ? 'auditoria__girando' : ''} />
-            Actualizar
+            {actualizando ? 'Actualizando…' : 'Actualizar'}
           </button>
           <button
             type="button"
@@ -243,6 +380,27 @@ function UsoAuditoria({ token }) {
           </button>
         </div>
       </header>
+
+      <div className="auditoria__periodos">
+        <span className="auditoria__periodos-etiqueta">Periodo</span>
+        <div className="auditoria__segmentos" role="group" aria-label="Periodo">
+          {PERIODOS.map(({ id, etiqueta, ayuda }) => (
+            <button
+              type="button"
+              key={id}
+              className={periodo === id ? 'activo' : ''}
+              aria-pressed={periodo === id}
+              title={ayuda}
+              onClick={() => elegirPeriodo(id)}
+            >
+              {etiqueta}
+            </button>
+          ))}
+        </div>
+        <small className="auditoria__periodos-ayuda">
+          {periodoActual ? periodoActual.ayuda : 'Rango personalizado (Desde / Hasta)'}
+        </small>
+      </div>
 
       <form className="auditoria__filtros" onSubmit={aplicarFiltros}>
         <label>
@@ -305,13 +463,33 @@ function UsoAuditoria({ token }) {
 
       <div className="auditoria__tarjetas">
         {[
-          { icono: FiMessageSquare, etiqueta: 'Consultas', valor: resumen?.totalConsultas ?? 0, ayuda: 'Preguntas al asistente', tono: 'rojo' },
-          { icono: FiDownloadCloud, etiqueta: 'Descargas', valor: resumen?.totalDescargas ?? 0, ayuda: 'Total de todo el personal', tono: 'azul' },
-          { icono: FiTrendingUp, etiqueta: 'Promedio mensual', valor: promedioMensual, ayuda: 'Consultas por mes', tono: 'neutro' },
-          { icono: FiClock, etiqueta: 'Tiempo de respuesta', valor: segundos(resumen?.tiempoPromedioMs), ayuda: 'Promedio por consulta', tono: 'ambar' },
-        ].map(({ icono: Icono, etiqueta, valor, ayuda, tono }) => (
-          <div className="auditoria__tarjeta" key={etiqueta}>
+          { icono: FiMessageSquare, etiqueta: 'Consultas', valor: totalConsultas, ayuda: 'Preguntas al asistente', tono: 'rojo', explicacion: explicaciones.Consultas },
+          { icono: FiDownloadCloud, etiqueta: 'Descargas', valor: resumen?.totalDescargas ?? 0, ayuda: 'Total de todo el personal', tono: 'azul', explicacion: explicaciones.Descargas },
+          { icono: FiTrendingUp, etiqueta: `Promedio por ${unidadPromedio}`, valor: promedioPorPeriodo, ayuda: `Consultas por ${unidadPromedio}`, tono: 'neutro', explicacion: explicaciones.Promedio },
+          {
+            icono: FiClock,
+            etiqueta: 'Tiempo de respuesta',
+            valor: segundos(tiempo.promedioMs),
+            ayuda: tiempo.consultas ? `Promedio · mediana ${segundos(tiempo.medianaMs)}` : 'Promedio por consulta',
+            tono: 'ambar',
+            explicacion: explicaciones.Tiempo,
+          },
+        ].map(({ icono: Icono, etiqueta, valor, ayuda, tono, explicacion }) => (
+          <div className="auditoria__tarjeta" key={etiqueta} tabIndex={0} aria-describedby={`explicacion-${tono}`}>
             <span className={`auditoria__tarjeta-icono auditoria__tarjeta-icono--${tono}`}><Icono aria-hidden="true" /></span>
+            <span className="auditoria__tarjeta-info" aria-hidden="true"><FiInfo /></span>
+            <span className="auditoria__tarjeta-explicacion" role="tooltip" id={`explicacion-${tono}`}>
+              <strong className="auditoria__explicacion-titulo">¿Cómo se calcula?</strong>
+              <span className="auditoria__explicacion-lista">
+                {explicacion.filas.map(([clave, valor]) => (
+                  <span className={`auditoria__explicacion-fila${clave === 'Aplicada' ? ' auditoria__explicacion-fila--formula' : ''}`} key={clave}>
+                    <span>{clave}</span>
+                    <span>{valor}</span>
+                  </span>
+                ))}
+              </span>
+              {explicacion.nota && <small className="auditoria__explicacion-nota">{explicacion.nota}</small>}
+            </span>
             <div>
               <span className="auditoria__tarjeta-etiqueta">{etiqueta}</span>
               <strong>{valor}</strong>
@@ -326,24 +504,7 @@ function UsoAuditoria({ token }) {
       <div className="auditoria__panel">
         <div className="auditoria__panel-cabecera">
           <h3>Uso en el tiempo</h3>
-          <div className="auditoria__segmentos" role="group" aria-label="Agrupar por">
-            {AGRUPACIONES.map(({ id, etiqueta }) => {
-              const deshabilitado = id === 'hora' && !horaDisponible;
-              return (
-                <button
-                  type="button"
-                  key={id}
-                  className={agruparEfectivo === id ? 'activo' : ''}
-                  aria-pressed={agruparEfectivo === id}
-                  disabled={deshabilitado}
-                  title={deshabilitado ? 'Elige un rango de hasta 7 días (Desde y Hasta) para ver por hora' : undefined}
-                  onClick={() => setAgrupacion(id)}
-                >
-                  {etiqueta}
-                </button>
-              );
-            })}
-          </div>
+          <small className="auditoria__tenue">{periodoActual ? periodoActual.ayuda : `Rango personalizado, por ${({ hora: 'hora', dia: 'día', semana: 'semana', mes: 'mes' })[agruparEfectivo]}`}</small>
         </div>
         <GraficaUsoAuditoria serie={resumen?.serie || []} agrupar={resumen?.agrupar || agruparEfectivo} />
       </div>
@@ -467,7 +628,9 @@ function UsoAuditoria({ token }) {
 
       <div className="auditoria__panel auditoria__panel--tabla">
         <h3>Actividad reciente ({listado.total})</h3>
-        <div className="auditoria__tabla-wrap">
+        {/* Con más de 10 eventos la tabla deja de crecer y se desplaza por
+            dentro, con el encabezado fijo. */}
+        <div className={`auditoria__tabla-wrap${listado.eventos.length > 10 ? ' auditoria__tabla-wrap--scroll' : ''}`}>
           <table className="auditoria__tabla">
             <thead>
               <tr>

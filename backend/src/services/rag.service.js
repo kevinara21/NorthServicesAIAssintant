@@ -1,14 +1,14 @@
 'use strict';
 
-const crypto = require('node:crypto');
+const { hashContenido, escaparRegex } = require('../utils/texto');
 const { getDB } = require('../db/mongodb');
 
-// RAG unificado (fase 2).
+// RAG unificado.
 //
-// El backend histórico consulta una colección distinta por cada categoría.
-// Este servicio ofrece UNA sola búsqueda sobre `rag_documents` y se activa
-// con RAG_BACKEND=unified. Por defecto sigue en `legacy` para no cambiar el
-// comportamiento ni exigir la reindexación inmediata.
+// Todo el conocimiento vive en UNA colección, `rag_documents`, y cada
+// fragmento lleva su `categoriaId`. La búsqueda filtra por las categorías que
+// el rol tiene permitidas. (El antiguo modo con una colección por categoría se
+// retiró.)
 //
 // La papelera de archivos es una colección aparte: `rag_documents_trash`.
 // Así el contenido borrado no está en la colección que consulta la IA ni
@@ -24,18 +24,6 @@ const INDICE = process.env.RAG_VECTOR_INDEX || 'vector_index_rag';
 const LIMITE_POR_DEFECTO = Number(process.env.RAG_LIMIT || 5);
 const CANDIDATOS = Number(process.env.RAG_NUM_CANDIDATES || 200);
 const UMBRAL = Number(process.env.RAG_SCORE_THRESHOLD || 0.56);
-
-function backendUnificadoActivo() {
-  return String(process.env.RAG_BACKEND || 'legacy').toLowerCase() === 'unified';
-}
-
-function hashContenido(texto) {
-  return crypto.createHash('sha256').update(String(texto || '')).digest('hex');
-}
-
-function escaparRegex(texto) {
-  return String(texto || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 function mapearFila(fila) {
   return {
@@ -199,8 +187,14 @@ async function indexarVectores(vectores, { categoria } = {}) {
     .filter((vector) => vector && Array.isArray(vector.embedding))
     .map((vector) => {
       const indiceFragmento = vector.indiceFragmento || 0;
+      // La versión forma parte del id: sin ella, indexar la versión 2 de un
+      // archivo sobrescribía los fragmentos 1..n de la versión 1 y, al volver
+      // a activar la versión anterior desde el historial, casi no quedaba
+      // contenido. Reindexar la MISMA versión sigue reemplazando sus fragmentos.
+      const version = vector.versionArchivo || vector.version || null;
+      const origenId = vector.archivoId || vector.recursoId || vector.manualId || 'doc';
       const documentoId = vector.documentoId
-        || `${vector.archivoId || vector.recursoId || vector.manualId || 'doc'}:${indiceFragmento}`;
+        || (version ? `${origenId}:${version}:${indiceFragmento}` : `${origenId}:${indiceFragmento}`);
       const contenido = String(vector.contenido_texto || '');
       return {
         replaceOne: {
@@ -213,7 +207,7 @@ async function indexarVectores(vectores, { categoria } = {}) {
             indiceFragmento,
             totalFragmentos: vector.totalFragmentos || null,
             hashContenido: hashContenido(contenido),
-            version: vector.versionArchivo || vector.version || null,
+            version,
             versionId: vector.versionId || null,
             nombreManual: vector.nombreManual || vector.nombreArchivo || 'Documento',
             titulo_seccion: vector.titulo_seccion || '',
@@ -249,30 +243,6 @@ async function desactivarPorArchivo(archivoId) {
   const resultado = await getDB()
     .collection(COLECCION)
     .updateMany({ archivoId }, { $set: { activo: false, desactivadoEn: new Date() } });
-  return { modificados: resultado.modifiedCount };
-}
-
-async function activarPorArchivo(archivoId) {
-  if (!archivoId) return { modificados: 0 };
-  const resultado = await getDB()
-    .collection(COLECCION)
-    .updateMany({ archivoId }, { $set: { activo: true } });
-  return { modificados: resultado.modifiedCount };
-}
-
-async function desactivarPorCategoria(categoriaId) {
-  if (!categoriaId) return { modificados: 0 };
-  const resultado = await getDB()
-    .collection(COLECCION)
-    .updateMany({ categoriaId }, { $set: { activo: false } });
-  return { modificados: resultado.modifiedCount };
-}
-
-async function activarPorCategoria(categoriaId) {
-  if (!categoriaId) return { modificados: 0 };
-  const resultado = await getDB()
-    .collection(COLECCION)
-    .updateMany({ categoriaId }, { $set: { activo: true } });
   return { modificados: resultado.modifiedCount };
 }
 
@@ -436,24 +406,6 @@ async function restaurarVectores(documentos) {
   return { restaurados: operaciones.length };
 }
 
-async function eliminarPorArchivo(archivoId) {
-  if (!archivoId) return { eliminados: 0 };
-  const [activos, papelera] = await Promise.all([
-    getDB().collection(COLECCION).deleteMany({ archivoId }),
-    getDB().collection(COLECCION_PAPELERA).deleteMany({ archivoId }),
-  ]);
-  return { eliminados: (activos.deletedCount || 0) + (papelera.deletedCount || 0) };
-}
-
-async function eliminarPorManual(manualId) {
-  if (!manualId) return { eliminados: 0 };
-  const [activos, papelera] = await Promise.all([
-    getDB().collection(COLECCION).deleteMany({ manualId }),
-    getDB().collection(COLECCION_PAPELERA).deleteMany({ manualId }),
-  ]);
-  return { eliminados: (activos.deletedCount || 0) + (papelera.deletedCount || 0) };
-}
-
 async function eliminarPorRecurso(recursoId) {
   if (!recursoId) return { eliminados: 0 };
   const [activos, papelera] = await Promise.all([
@@ -526,10 +478,6 @@ async function eliminarPorOrigen(origen, { anterioresA = null } = {}) {
 let cacheIndiceDisponible = { valor: null, expira: 0 };
 const TTL_CACHE_INDICE_MS = 60000;
 
-function invalidarCacheIndice() {
-  cacheIndiceDisponible = { valor: null, expira: 0 };
-}
-
 async function indiceDisponible({ usarCache = true } = {}) {
   const ahora = Date.now();
   if (usarCache && cacheIndiceDisponible.valor !== null && ahora < cacheIndiceDisponible.expira) {
@@ -567,15 +515,10 @@ async function estadisticas() {
 
 module.exports = {
   COLECCION,
-  COLECCION_PAPELERA,
   INDICE,
-  backendUnificadoActivo,
   buscarUnificado,
   indexarVectores,
   desactivarPorArchivo,
-  activarPorArchivo,
-  desactivarPorCategoria,
-  activarPorCategoria,
   desactivarObsoletosPorArchivo,
   activarVersionArchivo,
   moverArchivoAPapelera,
@@ -583,9 +526,7 @@ module.exports = {
   eliminarArchivoPermanente,
   moverCategoriaAPapelera,
   restaurarCategoriaDesdePapelera,
-  eliminarPorArchivo,
   eliminarPorArchivoVersion,
-  eliminarPorManual,
   eliminarPorRecurso,
   desactivarObsoletosPorRecurso,
   activarVersionRecurso,
@@ -596,7 +537,6 @@ module.exports = {
   obtenerPorArchivo,
   restaurarVectores,
   indiceDisponible,
-  invalidarCacheIndice,
   estadisticas,
   hashContenido,
 };

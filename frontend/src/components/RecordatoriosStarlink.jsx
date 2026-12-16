@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { FiBell, FiBellOff, FiRefreshCw, FiSend, FiX } from 'react-icons/fi';
+import { FiRefreshCw, FiSend, FiX } from 'react-icons/fi';
 import { apiJson } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 
@@ -282,10 +282,13 @@ export default function RecordatoriosStarlink({ token, onCerrar }) {
                         className={`recordatorios-switch ${destinatario.activo ? 'recordatorios-switch--on' : ''}`}
                         onClick={() => guardar(destinatario, { activo: !destinatario.activo })}
                         disabled={guardando}
-                        aria-pressed={destinatario.activo}
+                        role="switch"
+                        aria-checked={destinatario.activo}
                         title={destinatario.activo ? 'Dejar de enviar correos' : 'Enviar correos'}
                       >
-                        {destinatario.activo ? <FiBell aria-hidden="true" /> : <FiBellOff aria-hidden="true" />}
+                        <span className="recordatorios-switch__pista" aria-hidden="true">
+                          <span className="recordatorios-switch__perilla" />
+                        </span>
                         {destinatario.activo ? 'Recibe correos' : 'Sin correos'}
                       </button>
                       </div>

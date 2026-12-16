@@ -1,16 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { FiBookOpen, FiBox, FiCheckCircle, FiClock, FiEdit, FiLayers, FiSearch, FiTrash2, FiUploadCloud } from 'react-icons/fi';
-import { apiFetch } from '../services/api';
+import { FiBookOpen, FiBox, FiCheckCircle, FiClock, FiLayers, FiSearch, FiTrash2, FiUploadCloud } from 'react-icons/fi';
+import { apiFetch, apiJson } from '../services/api';
+import { formatearFecha } from '../utils/formato';
 import { useNotification } from '../context/NotificationContext';
 import useDescarga from '../hooks/useDescarga';
 import OilLoader from './common/OilLoader';
-
-function formatearFecha(valor) {
-  if (!valor) return 'Sin fecha';
-  const fecha = valor?.toDate ? valor.toDate() : new Date(valor?._seconds ? valor._seconds * 1000 : valor);
-  if (Number.isNaN(fecha.getTime())) return 'Sin fecha';
-  return fecha.toLocaleDateString('es-PE', { day: '2-digit', month: 'short', year: 'numeric' });
-}
 
 function normalizarVersiones(recurso) {
   if (Array.isArray(recurso.versiones) && recurso.versiones.length) return recurso.versiones;
@@ -33,9 +27,6 @@ export default function Recursos({ token, uid, esAdministrador }) {
   const [busqueda, setBusqueda] = useState('');
   const [cargando, setCargando] = useState(true);
   const [confirmacion, setConfirmacion] = useState({ visible: false, titulo: '', mensaje: '', onConfirm: null });
-  const [editando, setEditando] = useState(null);
-  const [descripcionEditada, setDescripcionEditada] = useState('');
-  const [guardandoDescripcion, setGuardandoDescripcion] = useState(false);
   const [versionesModal, setVersionesModal] = useState(null);
   const [versiones, setVersiones] = useState([]);
   const [cargandoVersiones, setCargandoVersiones] = useState(false);
@@ -46,15 +37,15 @@ export default function Recursos({ token, uid, esAdministrador }) {
 
   const puedeEliminar = (recurso) => esAdministrador || Boolean(uid && recurso.propietarioUid === uid);
 
-  const cargarRecursos = async () => {
-    setCargando(true);
+  const cargarRecursos = async ({ silencioso = false } = {}) => {
+    if (!silencioso) setCargando(true);
     try {
-      const respuesta = await apiFetch('/api/recursos', { headers: { Authorization: `Bearer ${token}` } });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudieron cargar los recursos.');
-      setRecursos(data.recursos || []);
-    } catch (error) { notificarError(error.message, { titulo: 'No se pudieron cargar los recursos' }); }
-    finally { setCargando(false); }
+      const data = await apiJson('/api/recursos', { token, mensajeError: 'No se pudieron cargar los recursos.' });
+      const lista = data.recursos || [];
+      setRecursos(lista);
+      return lista;
+    } catch (error) { notificarError(error.message, { titulo: 'No se pudieron cargar los recursos' }); return null; }
+    finally { if (!silencioso) setCargando(false); }
   };
 
   useEffect(() => { cargarRecursos(); }, []);
@@ -80,9 +71,7 @@ export default function Recursos({ token, uid, esAdministrador }) {
       onConfirm: async () => {
         setConfirmacion({ visible: false });
         try {
-          const respuesta = await apiFetch(`/api/admin/recursos/${recurso.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
-          const data = await respuesta.json();
-          if (!respuesta.ok) throw new Error(data.error || 'No se pudo eliminar el recurso.');
+          const data = await apiJson(`/api/admin/recursos/${recurso.id}`, { method: 'DELETE', token, mensajeError: 'No se pudo eliminar el recurso.' });
           setRecursos((actual) => actual.filter((item) => item.id !== recurso.id));
           notificarExito(data.mensaje, { titulo: 'Recurso eliminado' });
         } catch (error) { notificarError(error.message, { titulo: 'No se pudo eliminar' }); }
@@ -90,38 +79,13 @@ export default function Recursos({ token, uid, esAdministrador }) {
     });
   };
 
-  const guardarDescripcion = async () => {
-    const recurso = versionesModal || editando;
-    if (!recurso) return;
-    const descripcion = descripcionEditada.trim();
-    if (!descripcion) return notificarError('La descripción no puede quedar vacía.', { titulo: 'Descripción inválida' });
-    setGuardandoDescripcion(true);
-    try {
-      const respuesta = await apiFetch(`/api/admin/recursos/${recurso.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ descripcion }),
-      });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo actualizar la descripción.');
-      const nuevaDesc = data.descripcion || descripcion;
-      setRecursos((actual) => actual.map((item) => item.id === recurso.id ? { ...item, descripcion: nuevaDesc } : item));
-      setVersionesModal((actual) => (actual?.id === recurso.id ? { ...actual, descripcion: nuevaDesc } : actual));
-      setEditando(null);
-      notificarExito(data.mensaje || 'Descripción actualizada.', { titulo: 'Recurso actualizado' });
-    } catch (error) { notificarError(error.message, { titulo: 'No se pudo editar' }); }
-    finally { setGuardandoDescripcion(false); }
-  };
-
   const abrirVersiones = async (recurso) => {
     setVersionesModal(recurso);
-    setDescripcionEditada(recurso.descripcion || '');
-    setNuevaVersion({ version: '', descripcion: '', zip: null, pdf: null });
+    // La descripción de la nueva versión parte de la descripción actual del recurso.
+    setNuevaVersion({ version: '', descripcion: recurso.descripcion || '', zip: null, pdf: null });
     setCargandoVersiones(true);
     try {
-      const respuesta = await apiFetch(`/api/recursos/${recurso.id}/versiones`, { headers: { Authorization: `Bearer ${token}` } });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudieron cargar las versiones.');
+      const data = await apiJson(`/api/recursos/${recurso.id}/versiones`, { token, mensajeError: 'No se pudieron cargar las versiones.' });
       setVersiones(data.versiones || []);
     } catch (error) {
       setVersiones(normalizarVersiones(recurso));
@@ -133,7 +97,15 @@ export default function Recursos({ token, uid, esAdministrador }) {
     const respuesta = await apiFetch(`/api/recursos/${recursoId}/versiones`, { headers: { Authorization: `Bearer ${token}` } });
     const data = await respuesta.json();
     if (respuesta.ok) setVersiones(data.versiones || []);
-    await cargarRecursos();
+    // Recarga la lista sin mostrar el cargador de página completa (desmontaría el
+    // modal) y sincroniza la descripción vigente: al publicar o activar una
+    // versión, la descripción del recurso pasa a ser la de esa versión.
+    const lista = await cargarRecursos({ silencioso: true });
+    const actualizado = lista?.find((item) => item.id === recursoId);
+    if (actualizado) {
+      setVersionesModal((actual) => (actual?.id === recursoId ? { ...actual, ...actualizado } : actual));
+      setNuevaVersion((actual) => ({ ...actual, descripcion: actualizado.descripcion || '' }));
+    }
   };
 
   const subirNuevaVersion = async () => {
@@ -148,15 +120,9 @@ export default function Recursos({ token, uid, esAdministrador }) {
       formData.append('descripcion', nuevaVersion.descripcion.trim() || versionesModal.descripcion || '');
       if (nuevaVersion.zip) formData.append('zip', nuevaVersion.zip);
       if (nuevaVersion.pdf) formData.append('pdf', nuevaVersion.pdf);
-      const respuesta = await apiFetch(`/api/recursos/${versionesModal.id}/versiones`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        body: formData,
-      });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo publicar la versión.');
+      const data = await apiJson(`/api/recursos/${versionesModal.id}/versiones`, { method: 'POST', token, body: formData, mensajeError: 'No se pudo publicar la versión.' });
       notificarExito(data.mensaje || 'Versión publicada.', { titulo: 'Versión publicada' });
-      setNuevaVersion({ version: '', descripcion: versionesModal.descripcion || '', zip: null, pdf: null });
+      setNuevaVersion({ version: '', descripcion: nuevaVersion.descripcion.trim() || versionesModal.descripcion || '', zip: null, pdf: null });
       await refrescarVersiones(versionesModal.id);
     } catch (error) { notificarError(error.message, { titulo: 'No se pudo publicar la versión' }); }
     finally { setSubiendoVersion(false); }
@@ -165,12 +131,7 @@ export default function Recursos({ token, uid, esAdministrador }) {
   const activarVersion = async (version) => {
     if (!versionesModal) return;
     try {
-      const respuesta = await apiFetch(`/api/recursos/${versionesModal.id}/versiones/${version.id}/activar`, {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo activar la versión.');
+      const data = await apiJson(`/api/recursos/${versionesModal.id}/versiones/${version.id}/activar`, { method: 'PUT', token, mensajeError: 'No se pudo activar la versión.' });
       notificarExito(data.mensaje, { titulo: 'Versión activa' });
       await refrescarVersiones(versionesModal.id);
     } catch (error) { notificarError(error.message, { titulo: 'No se pudo activar' }); }
@@ -185,12 +146,7 @@ export default function Recursos({ token, uid, esAdministrador }) {
       onConfirm: async () => {
         setConfirmacion({ visible: false });
         try {
-          const respuesta = await apiFetch(`/api/recursos/${versionesModal.id}/versiones/${version.id}`, {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          const data = await respuesta.json();
-          if (!respuesta.ok) throw new Error(data.error || 'No se pudo eliminar la versión.');
+          const data = await apiJson(`/api/recursos/${versionesModal.id}/versiones/${version.id}`, { method: 'DELETE', token, mensajeError: 'No se pudo eliminar la versión.' });
           notificarExito(data.mensaje, { titulo: 'Versión eliminada' });
           await refrescarVersiones(versionesModal.id);
         } catch (error) { notificarError(error.message, { titulo: 'No se pudo eliminar la versión' }); }
@@ -243,17 +199,6 @@ export default function Recursos({ token, uid, esAdministrador }) {
 
           <div style={{ padding: 24, display: 'grid', gap: 16 }}>
             {esAdministrador && (
-              <div style={{ border: '1px solid var(--color-border)', borderRadius: 12, padding: 16, background: 'var(--color-surface-soft, rgba(148,163,184,0.04))' }}>
-                <div style={{ fontWeight: 700, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--color-text-main)' }}><FiEdit /> Descripción del recurso</div>
-                <textarea rows={4} maxLength={1000} value={descripcionEditada} onChange={(e) => setDescripcionEditada(e.target.value)} style={{ width: '100%', boxSizing: 'border-box', padding: 10, borderRadius: 8, border: '1px solid var(--color-border-strong)', background: 'var(--color-surface)', color: 'var(--color-text-main)', fontFamily: 'inherit', fontSize: 14, resize: 'vertical' }} />
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, gap: 10 }}>
-                  <small style={{ color: 'var(--color-text-muted)' }}>{descripcionEditada.length}/1000</small>
-                  <button type="button" disabled={guardandoDescripcion || !descripcionEditada.trim()} onClick={guardarDescripcion} style={{ padding: '8px 16px', border: 'none', borderRadius: 8, background: '#DC2626', color: '#fff', cursor: guardandoDescripcion || !descripcionEditada.trim() ? 'not-allowed' : 'pointer', fontWeight: 700, fontSize: 13, opacity: guardandoDescripcion || !descripcionEditada.trim() ? 0.6 : 1 }}>{guardandoDescripcion ? 'Guardando…' : 'Guardar descripción'}</button>
-                </div>
-              </div>
-            )}
-
-            {esAdministrador && (
               <div style={{ border: '1px solid var(--color-border)', borderRadius: 12, padding: 16 }}>
                 <div style={{ fontWeight: 700, marginBottom: 4, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--color-text-main)' }}><FiUploadCloud /> Publicar nueva versión</div>
                 <p style={{ color: 'var(--color-text-muted)', fontSize: 13, margin: '0 0 12px' }}>Adjunta un nuevo manual o instalador. La versión publicada quedará activa y las anteriores aisladas.</p>
@@ -294,8 +239,12 @@ export default function Recursos({ token, uid, esAdministrador }) {
                     </label>
                   </div>
                 </div>
-                <label style={{ display: 'grid', gap: 4, fontSize: 13, marginTop: 10, color: 'var(--color-text-main)' }}>Descripción de esta versión (opcional)
-                  <textarea rows={2} value={nuevaVersion.descripcion} onChange={(e) => setNuevaVersion((a) => ({ ...a, descripcion: e.target.value }))} style={{ padding: 9, borderRadius: 8, border: '1px solid var(--color-border-strong)', background: 'var(--color-surface)', color: 'var(--color-text-main)', resize: 'vertical' }} />
+                <label style={{ display: 'grid', gap: 4, fontSize: 13, marginTop: 10, color: 'var(--color-text-main)' }}>Descripción
+                  <textarea rows={3} maxLength={1000} value={nuevaVersion.descripcion} onChange={(e) => setNuevaVersion((a) => ({ ...a, descripcion: e.target.value }))} style={{ padding: 9, borderRadius: 8, border: '1px solid var(--color-border-strong)', background: 'var(--color-surface)', color: 'var(--color-text-main)', fontFamily: 'inherit', fontSize: 14, resize: 'vertical' }} />
+                  <small style={{ color: 'var(--color-text-muted)', display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                    <span>Muestra la descripción actual; cámbiala si la nueva versión lo requiere.</span>
+                    <span>{nuevaVersion.descripcion.length}/1000</span>
+                  </small>
                 </label>
                 <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
                   <button type="button" className="profile-primary-button" disabled={subiendoVersion} onClick={subirNuevaVersion}>{subiendoVersion ? 'Publicando…' : 'Publicar versión'}</button>
@@ -321,6 +270,11 @@ export default function Recursos({ token, uid, esAdministrador }) {
                             {version.manual?.nombreArchivo && <span><FiBookOpen style={{ verticalAlign: 'middle' }} /> {version.manual.nombreArchivo}</span>}
                             {version.software?.nombreArchivo && <span><FiBox style={{ verticalAlign: 'middle' }} /> {version.software.nombreArchivo}</span>}
                           </div>
+                          {(activa ? versionesModal.descripcion || version.descripcion : version.descripcion) && (
+                            <p style={{ fontSize: 13, color: 'var(--color-text-soft)', margin: '8px 0 0', lineHeight: 1.5 }}>
+                              {activa ? versionesModal.descripcion || version.descripcion : version.descripcion}
+                            </p>
+                          )}
                         </div>
                         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                           {!activa && <button type="button" className="resource-icon-button" onClick={() => activarVersion(version)} title="Activar esta versión" aria-label="Activar esta versión"><FiCheckCircle /></button>}

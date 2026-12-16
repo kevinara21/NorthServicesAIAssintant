@@ -153,56 +153,6 @@ function fechaDesdeNombreArchivo(nombre) {
 }
 
 /**
- * Obtiene PDFs directamente desde una consulta API (sin recursión)
- * bajo un folder padre opcional.
- *
- * orden: 'modificados'   -> modifiedTime desc (más reciente primero, por defecto)
- *        'creados'       -> createdTime asc (orden real de subida en Drive)
- *        'nombre'        -> name asc
- *        'nombre_fecha'  -> por la fecha/hora del NOMBRE (el primero real)
- *        'nombre_fecha_desc' -> por la fecha del NOMBRE, del más nuevo al más viejo
- */
-async function listarPdfsDirectos({ folderId, limit, fieldsExtra = '', orden = 'modificados' }) {
-  const condiciones = [
-    folderId ? `'${folderId}' in parents` : null,
-    `mimeType = '${MIME_PDF}'`,
-    'trashed = false',
-  ].filter(Boolean).join(' and ');
-
-  const orderBy =
-    orden === 'creados'
-      ? 'createdTime asc'
-      : orden === 'nombre' || orden === 'nombre_fecha'
-        ? 'name asc'
-        : 'modifiedTime desc';
-
-  const params = new URLSearchParams({
-    q: condiciones,
-    fields: `files(id,name,mimeType,modifiedTime,createdTime,size${fieldsExtra ? ',' + fieldsExtra : ''})`,
-    pageSize: String(limit),
-    orderBy,
-    supportsAllDrives: 'true',
-    includeItemsFromAllDrives: 'true',
-  });
-
-  const respuesta = await driveFetch(`${DRIVE_API}/files?${params.toString()}`);
-  const data = await respuesta.json();
-
-  const files = data.files || [];
-
-  if (orden === 'nombre_fecha') {
-    files.sort(
-      (a, b) =>
-        fechaDesdeNombreArchivo(a.name).localeCompare(
-          fechaDesdeNombreArchivo(b.name)
-        )
-    );
-  }
-
-  return files;
-}
-
-/**
  * Caché corta del árbol de PDFs de Drive.
  *
  * Recorrer todas las subcarpetas cuesta decenas de llamadas a la API y el
@@ -228,10 +178,6 @@ function guardarCacheArbol(clave, pdfs) {
     const masAntigua = cacheArbol.keys().next().value;
     cacheArbol.delete(masAntigua);
   }
-}
-
-function limpiarCacheArbol() {
-  cacheArbol.clear();
 }
 
 /**
@@ -582,12 +528,10 @@ function extraerTextoPdf(buffer) {
 }
 
 module.exports = {
-  FOLDER_OPERACIONES,
   DRIVE_MAX_ARCHIVOS,
   DRIVE_INLINE_MAX_BYTES,
   DRIVE_TEXTO_MAX_CHARS,
   listarReportesPdf,
   descargarArchivoBuffer,
   extraerTextoPdf,
-  limpiarCacheArbol,
 };

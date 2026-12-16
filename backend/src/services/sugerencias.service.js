@@ -234,7 +234,6 @@ module.exports = {
   cambiarEstado,
   eliminarSugerencia,
   obtenerImagen,
-  CATEGORIAS,
   ESTADOS,
   MAX_IMAGENES,
   MAX_BYTES_IMAGEN,

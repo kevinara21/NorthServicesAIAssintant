@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { FiEye, FiEyeOff } from 'react-icons/fi';
 import { createUserWithEmailAndPassword, signOut } from 'firebase/auth';
-import { doc, setDoc } from 'firebase/firestore';
-import { auth, db } from '../services/firebaseConfig';
+import { auth, obtenerFirestore } from '../services/firebaseConfig';
+import { apiFetch } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 
-export default function Register({ alVolverAlLogin, dentroDeAuthCard = false }) {
+// Siempre se muestra dentro de la tarjeta del login (Login.jsx).
+export default function Register({ alVolverAlLogin }) {
   const [nombre, setNombre] = useState('');
   const [apellido, setApellido] = useState('');
   const [password, setPassword] = useState('');
@@ -31,7 +32,7 @@ export default function Register({ alVolverAlLogin, dentroDeAuthCard = false }) 
   useEffect(() => {
     // Roles y áreas se leen del backend (derivados de los usuarios
     // registrados), no de una lista fija en el frontend.
-    fetch('/api/roles')
+    apiFetch('/api/roles')
       .then((r) => r.json())
       .then((data) => {
         if (data.ok && Array.isArray(data.roles)) {
@@ -39,7 +40,7 @@ export default function Register({ alVolverAlLogin, dentroDeAuthCard = false }) 
         }
       })
       .catch(() => {});
-    fetch('/api/areas')
+    apiFetch('/api/areas')
       .then((r) => r.json())
       .then((data) => {
         if (data.ok && Array.isArray(data.areas)) {
@@ -80,6 +81,7 @@ export default function Register({ alVolverAlLogin, dentroDeAuthCard = false }) 
       const userCredential = await createUserWithEmailAndPassword(auth, emailGenerado, password);
       const user = userCredential.user;
 
+      const { db, doc, setDoc } = await obtenerFirestore();
       await setDoc(doc(db, 'users', user.uid), {
         nombre: nombre.trim(),
         apellido: apellido.trim(),
@@ -114,16 +116,8 @@ export default function Register({ alVolverAlLogin, dentroDeAuthCard = false }) 
     }
   };
 
-  const contenidoRegistro = (
+  return (
     <>
-      {!dentroDeAuthCard && (
-        <div className="auth-header">
-          <img className="auth-logo" src="/NorthServices.svg" alt="North Services" />
-          <h1 className="auth-heading">Solicitud de Acceso</h1>
-          <p className="auth-subtitle">North Services AI Assistant</p>
-        </div>
-      )}
-
       <form className="auth-form" onSubmit={manejarRegistro}>
         {/* Fila 1: Nombre y Apellido */}
         <div className="auth-grid-2">
@@ -291,19 +285,5 @@ export default function Register({ alVolverAlLogin, dentroDeAuthCard = false }) 
         </button>
       </div>
     </>
-  );
-
-  if (dentroDeAuthCard) {
-    return contenidoRegistro;
-  }
-
-  return (
-    <div className="auth-viewport">
-      <div className="auth-viewport-grid" aria-hidden="true" />
-      <div className="auth-viewport-watermark" aria-hidden="true" />
-      <div className="auth-card auth-card-registro">
-        {contenidoRegistro}
-      </div>
-    </div>
   );
 }

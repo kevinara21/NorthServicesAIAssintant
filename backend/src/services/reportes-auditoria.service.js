@@ -60,6 +60,17 @@ const RECURSOS = { software: 'Software', manual: 'Manual', archivo: 'Archivo' };
 const TIPOS = { consulta: 'Consulta', descarga: 'Descarga' };
 const VALORACIONES = { like: 'Útil', dislike: 'No útil', sin_valorar: 'Sin valorar' };
 const AGRUPACIONES = { hora: 'Por hora', dia: 'Por día', semana: 'Por semana', mes: 'Por mes' };
+// Periodos rápidos de la pantalla (botones Hora / Día / Semana / Mes / Todo).
+const PERIODOS = {
+  hora: 'Hoy',
+  dia: 'Últimos 30 días',
+  semana: 'Últimas 12 semanas',
+  mes: 'Últimos 12 meses',
+  todo: 'Todo el historial',
+};
+const UNIDADES = {
+  hora: ['hora', 'horas'], dia: ['día', 'días'], semana: ['semana', 'semanas'], mes: ['mes', 'meses'],
+};
 
 // ============================================================
 // DATOS COMUNES
@@ -78,8 +89,15 @@ function fechaCorta(iso) {
   return `${dia}/${mes}/${anio}`;
 }
 
-function descripcionPeriodo({ desde, hasta }) {
-  if (desde && hasta) return `Del ${fechaCorta(desde)} al ${fechaCorta(hasta)}`;
+function descripcionPeriodo({ desde, hasta, periodo }, agrupar) {
+  const nombre = PERIODOS[periodo];
+  const porUnidad = AGRUPACIONES[agrupar] ? ` · ${AGRUPACIONES[agrupar].toLowerCase()}` : '';
+  if (nombre && periodo !== 'todo') {
+    const rango = desde === hasta ? fechaCorta(desde) : `del ${fechaCorta(desde)} al ${fechaCorta(hasta)}`;
+    return `${nombre} (${rango})${porUnidad}`;
+  }
+  if (!desde && !hasta) return `Todo el historial registrado${porUnidad}`;
+  if (desde && hasta) return `Del ${fechaCorta(desde)} al ${fechaCorta(hasta)}${porUnidad}`;
   if (desde) return `Desde el ${fechaCorta(desde)}`;
   if (hasta) return `Hasta el ${fechaCorta(hasta)}`;
   return 'Todo el historial registrado';
@@ -127,7 +145,63 @@ async function reunirDatos(parametros = {}) {
   ]);
   const votos = resumen.valoraciones || { likes: 0, dislikes: 0, motivos: [], fuentesDislike: [] };
   const totalVotos = votos.likes + votos.dislikes;
-  const meses = resumen.porMes || [];
+  // Mismo cálculo que la pantalla: consultas ÷ periodos de la gráfica,
+  // contando desde el primer periodo con actividad.
+  const serie = resumen.serie || [];
+  const primera = serie.findIndex((fila) => fila.consultas + fila.descargas > 0);
+  const periodosPromedio = primera === -1 ? [] : serie.slice(primera);
+  const consultasPromedio = periodosPromedio.reduce((suma, fila) => suma + fila.consultas, 0);
+  const [unidad, unidades] = UNIDADES[agrupar];
+  const femenino = agrupar === 'hora' || agrupar === 'semana';
+  const valorPromedio = periodosPromedio.length ? Math.round((consultasPromedio / periodosPromedio.length) * 10) / 10 : 0;
+  const promedio = { valor: valorPromedio, unidad };
+  const tiempo = resumen.tiempo || { consultas: 0, sumaMs: 0, promedioMs: resumen.tiempoPromedioMs || 0, medianaMs: 0, minimoMs: 0, maximoMs: 0 };
+  const seg = (ms) => `${(Number(ms || 0) / 1000).toFixed(1)} s`;
+  const capital = (texto) => texto.charAt(0).toUpperCase() + texto.slice(1);
+
+  // Cómo se calcula cada indicador: fórmula, fórmula con los valores reales
+  // y resultado. Es lo mismo que la pantalla muestra al pasar el cursor.
+  const porResultado = resumen.porResultado || [];
+  const formulas = [
+    {
+      indicador: 'Consultas',
+      filas: [
+        ['Fórmula', 'Suma de las preguntas al asistente, por resultado'],
+        ['Aplicada', porResultado.length
+          ? `${porResultado.map((fila) => `${fila.total} ${(RESULTADOS[fila.resultado] || fila.resultado).toLowerCase()}`).join(' + ')} = ${resumen.totalConsultas}`
+          : String(resumen.totalConsultas)],
+        ['Resultado', `${resumen.totalConsultas} consultas`],
+      ],
+      nota: 'Incluye saludos y preguntas fuera de alcance.',
+    },
+    {
+      indicador: `Promedio por ${unidad}`,
+      filas: periodosPromedio.length
+        ? [
+          ['Fórmula', `Consultas ÷ ${unidades} contadas`],
+          ['Aplicada', `${consultasPromedio} ÷ ${periodosPromedio.length} = ${valorPromedio}`],
+          [`${capital(unidades)} contadas`, periodosPromedio.length === 1
+            ? etiquetaPeriodo(periodosPromedio[0].periodo, agrupar)
+            : `De ${etiquetaPeriodo(periodosPromedio[0].periodo, agrupar)} a ${etiquetaPeriodo(periodosPromedio[periodosPromedio.length - 1].periodo, agrupar)} (${periodosPromedio.length})`],
+          ['Resultado', `${valorPromedio} consultas por ${unidad}`],
+        ]
+        : [['Resultado', 'Sin consultas en el periodo']],
+      nota: `Desde ${femenino ? 'la primera' : 'el primer'} ${unidad} con actividad; ${femenino ? 'las' : 'los'} ${unidades} sin consultas en medio cuentan como 0.`,
+    },
+    {
+      indicador: 'Tiempo de respuesta',
+      filas: tiempo.consultas
+        ? [
+          ['Fórmula', 'Suma de los tiempos ÷ respuestas'],
+          ['Aplicada', `${seg(tiempo.sumaMs)} ÷ ${tiempo.consultas} = ${seg(tiempo.promedioMs)}`],
+          ['Resultado', `${seg(tiempo.promedioMs)} de promedio`],
+          ['Mediana', seg(tiempo.medianaMs)],
+          ['Más rápida / lenta', `${seg(tiempo.minimoMs)} / ${seg(tiempo.maximoMs)}`],
+        ]
+        : [['Resultado', 'Sin respuestas en el periodo']],
+      nota: 'Solo respuestas reales (con o sin fuentes); sin saludos, fuera de alcance ni errores.',
+    },
+  ];
   return {
     resumen,
     eventos,
@@ -135,16 +209,23 @@ async function reunirDatos(parametros = {}) {
     votos,
     totalVotos,
     satisfaccion: totalVotos ? votos.likes / totalVotos : null,
-    promedioMensual: meses.length ? Math.round(meses.reduce((suma, fila) => suma + fila.consultas, 0) / meses.length) : 0,
-    periodo: descripcionPeriodo(parametros),
+    promedio,
+    tiempo,
+    seg,
+    formulas,
+    periodo: descripcionPeriodo(parametros, agrupar),
+    nombrePeriodo: PERIODOS[parametros.periodo] || (parametros.desde || parametros.hasta ? 'Rango personalizado' : 'Todo el historial'),
     filtros: descripcionFiltros(parametros),
     generado: formatoFechaHora.format(new Date()),
   };
 }
 
-function nombreArchivo(extension) {
+function nombreArchivo(extension, datos) {
   const hoy = new Date().toLocaleDateString('en-CA', { timeZone: ZONA_HORARIA });
-  return `Reporte_Auditoria_${hoy}.${extension}`;
+  const periodo = String(datos?.nombrePeriodo || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '');
+  return `Reporte_Auditoria_${periodo ? `${periodo}_` : ''}${hoy}.${extension}`;
 }
 
 // ============================================================
@@ -199,6 +280,7 @@ function hojaResumen(libro, datos) {
   };
   lineaInfo('Período', datos.periodo);
   if (datos.filtros) lineaInfo('Filtros', `${datos.filtros} (solo en la hoja Actividad)`);
+  lineaInfo('Cálculos', 'Fórmulas con los valores aplicados en la hoja Cálculos.');
   lineaInfo('Generado', `${datos.generado} (hora de Lima)`);
   lineaInfo('Privacidad', 'Registro anónimo: no incluye preguntas ni quién consultó o descargó.');
 
@@ -207,7 +289,7 @@ function hojaResumen(libro, datos) {
   const indicadores = [
     ['Consultas', datos.resumen.totalConsultas, '#,##0', 'Preguntas al asistente'],
     ['Descargas', datos.resumen.totalDescargas, '#,##0', 'Software, manuales y archivos'],
-    ['Tiempo de respuesta', (datos.resumen.tiempoPromedioMs || 0) / 1000, '0.0 "s"', 'Promedio por consulta'],
+    ['Tiempo de respuesta', (datos.tiempo.promedioMs || 0) / 1000, '0.0 "s"', datos.tiempo.consultas ? `Promedio · mediana ${datos.seg(datos.tiempo.medianaMs)}` : 'Promedio por consulta'],
     ['Satisfacción', datos.satisfaccion, '0%', datos.totalVotos ? `${datos.totalVotos} respuestas valoradas` : 'Sin valoraciones aún'],
   ];
   indicadores.forEach(([etiqueta, valor, formato, nota], indice) => {
@@ -293,9 +375,9 @@ function hojaResumen(libro, datos) {
   tabla('Resultado de las consultas', ['Resultado', 'Consultas', 'Participación'],
     resumen.porResultado.map((r) => [RESULTADOS[r.resultado] || r.resultado, r.total]));
   tabla('Fuentes más citadas', ['Manual o fuente', 'Citas', 'Participación'],
-    resumen.fuentes.map((f) => [f.fuente, f.total]));
+    resumen.fuentes.slice(0, 10).map((f) => [f.fuente, f.total]));
   tabla('Descargas más frecuentes', ['Archivo', 'Descargas', 'Participación'],
-    resumen.descargas.map((d) => [`${d.archivo} (${RECURSOS[d.recurso] || d.recurso || 'Archivo'})`, d.total]));
+    resumen.descargas.slice(0, 10).map((d) => [`${d.archivo} (${RECURSOS[d.recurso] || d.recurso || 'Archivo'})`, d.total]));
 }
 
 function hojaUso(libro, datos) {
@@ -395,6 +477,52 @@ function hojaActividad(libro, datos) {
     estiloCelda(nota.getCell(1), { tamano: 9, cursiva: true, color: COLORES.suave });
   }
 }
+// Hoja "Cálculos": cómo se obtiene cada indicador, en lista (fórmula,
+// fórmula con los valores reales y resultado), igual que en la pantalla.
+function hojaCalculos(libro, datos) {
+  const hoja = libro.addWorksheet('Cálculos', {
+    views: [{ showGridLines: false }],
+    pageSetup: { paperSize: 9, orientation: 'portrait', fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+  });
+  hoja.columns = [{ width: 3 }, { width: 22 }, { width: 70 }];
+  hoja.mergeCells('B1:C1');
+  hoja.getCell('B1').value = 'Cómo se calculan los indicadores';
+  estiloCelda(hoja.getCell('B1'), { tamano: 14, negrita: true });
+  hoja.getRow(1).height = 26;
+  hoja.mergeCells('B2:C2');
+  hoja.getCell('B2').value = `Período: ${datos.periodo}`;
+  estiloCelda(hoja.getCell('B2'), { tamano: 10, color: COLORES.suave });
+
+  let fila = 4;
+  for (const { indicador, filas, nota } of datos.formulas) {
+    hoja.mergeCells(`B${fila}:C${fila}`);
+    hoja.getCell(`B${fila}`).value = indicador;
+    estiloCelda(hoja.getCell(`B${fila}`), { tamano: 11, negrita: true, color: '#FFFFFF', fondo: COLORES.texto });
+    hoja.getRow(fila).height = 20;
+    fila += 1;
+    filas.forEach(([clave, valor], i) => {
+      const celdaClave = hoja.getCell(`B${fila}`);
+      const celdaValor = hoja.getCell(`C${fila}`);
+      celdaClave.value = clave;
+      celdaValor.value = valor;
+      const fondo = i % 2 ? COLORES.fondo : null;
+      estiloCelda(celdaClave, { tamano: 10, negrita: true, color: COLORES.suave, fondo });
+      estiloCelda(celdaValor, { tamano: 10, negrita: clave === 'Aplicada' || clave === 'Resultado', fondo });
+      celdaClave.border = { bottom: BORDE_FINO };
+      celdaValor.border = { bottom: BORDE_FINO };
+      fila += 1;
+    });
+    if (nota) {
+      hoja.mergeCells(`B${fila}:C${fila}`);
+      hoja.getCell(`B${fila}`).value = nota;
+      estiloCelda(hoja.getCell(`B${fila}`), { tamano: 9, color: COLORES.suave });
+      hoja.getCell(`B${fila}`).alignment = { wrapText: true, vertical: 'top' };
+      hoja.getRow(fila).height = 28;
+      fila += 1;
+    }
+    fila += 1;
+  }
+}
 
 async function generarExcel(parametros = {}) {
   const datos = await reunirDatos(parametros);
@@ -406,9 +534,10 @@ async function generarExcel(parametros = {}) {
 
   hojaResumen(libro, datos);
   hojaUso(libro, datos);
+  hojaCalculos(libro, datos);
   hojaActividad(libro, datos);
 
-  return { buffer: await libro.xlsx.writeBuffer(), nombre: nombreArchivo('xlsx') };
+  return { buffer: await libro.xlsx.writeBuffer(), nombre: nombreArchivo('xlsx', datos) };
 }
 
 // ============================================================
@@ -506,8 +635,8 @@ class ReportePdf {
     const tarjetas = [
       ['CONSULTAS', numero(datos.resumen.totalConsultas), 'Preguntas al asistente'],
       ['DESCARGAS', numero(datos.resumen.totalDescargas), 'Software y documentos'],
-      ['PROMEDIO MENSUAL', numero(datos.promedioMensual), 'Consultas por mes'],
-      ['TIEMPO DE RESPUESTA', `${(Math.round((datos.resumen.tiempoPromedioMs || 0) / 100) / 10).toFixed(1)} s`, 'Promedio por consulta'],
+      [`PROMEDIO POR ${datos.promedio.unidad.toUpperCase()}`, String(datos.promedio.valor), `Consultas por ${datos.promedio.unidad}`],
+      ['TIEMPO DE RESPUESTA', datos.seg(datos.tiempo.promedioMs), datos.tiempo.consultas ? `Promedio · mediana ${datos.seg(datos.tiempo.medianaMs)}` : 'Promedio por consulta'],
       ['SATISFACCIÓN', datos.satisfaccion === null ? '—' : `${Math.round(datos.satisfaccion * 100)} %`,
         datos.totalVotos ? `${numero(datos.totalVotos)} respuestas valoradas` : 'Sin valoraciones aún'],
     ];
@@ -522,7 +651,38 @@ class ReportePdf {
       this.doc.font('Helvetica').fontSize(7.4);
       this.texto(recortar(this.doc, nota, ancho - 28), x + 14, this.y + 47, { tamano: 7.4, color: COLORES.suave });
     });
-    this.y += alto + 20;
+    this.y += alto + 8;
+    // Cómo se calcula cada indicador: tres columnas con la fórmula, la
+    // fórmula con los valores reales y el resultado (como en la pantalla).
+    const columnas = datos.formulas.length;
+    const sepCol = 14;
+    const anchoCol = (ANCHO_UTIL - sepCol * (columnas - 1)) / columnas;
+    const anchoClave = 70;
+    const inicioY = this.y + 4;
+    let maxY = inicioY;
+    datos.formulas.forEach(({ indicador, filas, nota }, i) => {
+      const x = PAGINA.margen + i * (anchoCol + sepCol);
+      let y = inicioY;
+      this.texto(`¿Cómo se calcula? · ${indicador}`, x, y, { tamano: 7.6, negrita: true, color: COLORES.texto });
+      y += 12;
+      for (const [clave, valor] of filas) {
+        this.doc.font('Helvetica').fontSize(7.2);
+        const altoValor = this.doc.heightOfString(valor, { width: anchoCol - anchoClave });
+        this.doc.font('Helvetica-Bold').fontSize(7.2).fillColor(COLORES.suave).text(clave, x, y, { width: anchoClave - 6 });
+        this.doc.font(clave === 'Aplicada' ? 'Helvetica-Bold' : 'Helvetica').fontSize(7.2).fillColor(COLORES.texto)
+          .text(valor, x + anchoClave, y, { width: anchoCol - anchoClave });
+        y += Math.max(altoValor, 9) + 2;
+      }
+      if (nota) {
+        this.doc.font('Helvetica').fontSize(6.8);
+        const altoNota = this.doc.heightOfString(nota, { width: anchoCol });
+        this.doc.fillColor(COLORES.tenue).text(nota, x, y + 1, { width: anchoCol });
+        y += altoNota + 3;
+      }
+      maxY = Math.max(maxY, y);
+    });
+    this.y = maxY;
+    this.y += 12;
   }
 
   // ---------- Gráficos ----------
@@ -787,7 +947,7 @@ class ReportePdf {
       {
         titulo: 'Fuentes más citadas',
         subtitulo: 'Manuales y fuentes que más usa el asistente',
-        filas: resumen.fuentes.map((f) => ({ etiqueta: f.fuente, total: f.total })),
+        filas: resumen.fuentes.slice(0, 10).map((f) => ({ etiqueta: f.fuente, total: f.total })),
         color: COLORES.consultas,
         vacio: 'El asistente aún no ha citado fuentes.',
       },
@@ -808,7 +968,7 @@ class ReportePdf {
       {
         titulo: 'Descargas más frecuentes',
         subtitulo: 'Software, manuales y archivos',
-        filas: resumen.descargas.map((d) => ({ etiqueta: `${d.archivo} · ${RECURSOS[d.recurso] || d.recurso || 'Archivo'}`, total: d.total })),
+        filas: resumen.descargas.slice(0, 10).map((d) => ({ etiqueta: `${d.archivo} · ${RECURSOS[d.recurso] || d.recurso || 'Archivo'}`, total: d.total })),
         color: COLORES.descargas,
         vacio: 'Sin descargas registradas.',
       },
@@ -847,7 +1007,7 @@ async function generarPdf(parametros = {}) {
   });
   reporte.construir();
   await terminado;
-  return { buffer: Buffer.concat(partes), nombre: nombreArchivo('pdf') };
+  return { buffer: Buffer.concat(partes), nombre: nombreArchivo('pdf', datos) };
 }
 
 module.exports = { generarExcel, generarPdf };

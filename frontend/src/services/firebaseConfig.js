@@ -1,6 +1,5 @@
 import { initializeApp } from "firebase/app";
 import { getAuth } from "firebase/auth";
-import { getFirestore } from "firebase/firestore";
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -14,4 +13,10 @@ const firebaseConfig = {
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app);
+
+// Firestore (~390 KB) solo lo usa el registro: se descarga al registrarse,
+// no en la pantalla de inicio de sesión de todos los usuarios.
+export async function obtenerFirestore() {
+  const { getFirestore, doc, setDoc } = await import("firebase/firestore");
+  return { db: getFirestore(app), doc, setDoc };
+}

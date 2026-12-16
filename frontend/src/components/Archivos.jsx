@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FiCheck, FiCheckCircle, FiCheckSquare, FiChevronDown, FiClock, FiDownload, FiFile, FiFilter, FiLayers, FiPaperclip, FiPlus, FiRefreshCw, FiSearch, FiSquare, FiTrash2, FiUploadCloud, FiX } from 'react-icons/fi';
-import { apiFetch } from '../services/api';
+import { FiCheck, FiCheckCircle, FiCheckSquare, FiChevronDown, FiClock, FiDownload, FiFile, FiFilter, FiLayers, FiPaperclip, FiPlus, FiSearch, FiSquare, FiTrash2, FiUploadCloud, FiX } from 'react-icons/fi';
+import { apiFetch, apiJson } from '../services/api';
+import { formatearFecha } from '../utils/formato';
 import { useNotification } from '../context/NotificationContext';
 import useDescarga from '../hooks/useDescarga';
 import OilLoader from './common/OilLoader';
@@ -192,9 +193,7 @@ export default function Archivos({ token, usuario }) {
 
   const cargarArchivos = async () => {
     try {
-      const respuesta = await apiFetch('/api/archivos', { headers: { Authorization: `Bearer ${token}` } });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudieron cargar los archivos.');
+      const data = await apiJson('/api/archivos', { token, mensajeError: 'No se pudieron cargar los archivos.' });
       setArchivos(data.archivos || []);
     } catch (error) {
       notificarError(error.message, { titulo: 'No se pudieron cargar los archivos' });
@@ -205,9 +204,7 @@ export default function Archivos({ token, usuario }) {
 
   const cargarCategorias = async () => {
     try {
-      const respuesta = await apiFetch('/api/rag/categorias', { headers: { Authorization: `Bearer ${token}` } });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudieron cargar las categorías.');
+      const data = await apiJson('/api/rag/categorias', { token, mensajeError: 'No se pudieron cargar las categorías.' });
       const lista = data.categorias || [];
       setCategorias(lista);
       // La general es la fuente compartida: se propone por defecto y el
@@ -292,13 +289,7 @@ export default function Archivos({ token, usuario }) {
       // Cualquier rol puede crear la categoría. El backend la enlaza al rol de
 // quien la crea, así que el archivo recién subido se ve de inmediato sin que
 // un Administrador tenga que marcar permisos.
-const respuesta = await apiFetch('/api/rag/categorias', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify(nuevaCategoria),
-      });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo crear la categoría.');
+const data = await apiJson('/api/rag/categorias', { method: 'POST', token, cuerpo: nuevaCategoria, mensajeError: 'No se pudo crear la categoría.' });
       notificarExito(data.mensaje, { titulo: 'Categoría creada' });
       setNuevaCategoria({ nombre: '', descripcion: '' });
       setCreandoCategoria(false);
@@ -509,21 +500,12 @@ const respuesta = await apiFetch('/api/rag/categorias', {
     }
   };
 
-  const formatearFechaVersion = (valor) => {
-    if (!valor) return 'Sin fecha';
-    const fecha = valor?.toDate ? valor.toDate() : new Date(valor?._seconds ? valor._seconds * 1000 : valor);
-    if (Number.isNaN(fecha.getTime())) return 'Sin fecha';
-    return fecha.toLocaleDateString('es-PE', { day: '2-digit', month: 'short', year: 'numeric' });
-  };
-
   const abrirVersionesArchivo = async (item) => {
     versionesModalRef.current = item;
     setVersionesModal(item);
     setCargandoVersionesArchivo(true);
     try {
-      const respuesta = await apiFetch(`/api/archivos/${item.id}/versiones`, { headers: { Authorization: `Bearer ${token}` } });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudieron cargar las versiones.');
+      const data = await apiJson(`/api/archivos/${item.id}/versiones`, { token, mensajeError: 'No se pudieron cargar las versiones.' });
       setVersionesArchivo(data.versiones || []);
     } catch (error) {
       notificarError(error.message, { titulo: 'No se pudieron cargar las versiones' });
@@ -543,12 +525,7 @@ const respuesta = await apiFetch('/api/rag/categorias', {
   const activarVersionArchivo = async (version) => {
     if (!versionesModal) return;
     try {
-      const respuesta = await apiFetch(`/api/archivos/${versionesModal.id}/versiones/${version.id}/activar`, {
-        method: 'PUT',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo activar la versión.');
+      const data = await apiJson(`/api/archivos/${versionesModal.id}/versiones/${version.id}/activar`, { method: 'PUT', token, mensajeError: 'No se pudo activar la versión.' });
       notificarExito(data.mensaje, { titulo: 'Versión activa' });
       await refrescarVersionesArchivo(versionesModal.id);
     } catch (error) { notificarError(error.message, { titulo: 'No se pudo activar' }); }
@@ -564,12 +541,7 @@ const respuesta = await apiFetch('/api/rag/categorias', {
       onConfirm: async () => {
         setConfirmacion({ visible: false });
         try {
-          const respuesta = await apiFetch(`/api/archivos/${versionesModal.id}/versiones/${version.id}`, {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          const data = await respuesta.json();
-          if (!respuesta.ok) throw new Error(data.error || 'No se pudo eliminar la versión.');
+          const data = await apiJson(`/api/archivos/${versionesModal.id}/versiones/${version.id}`, { method: 'DELETE', token, mensajeError: 'No se pudo eliminar la versión.' });
           notificarExito(data.mensaje, { titulo: 'Versión eliminada' });
           await refrescarVersionesArchivo(versionesModal.id);
         } catch (error) { notificarError(error.message, { titulo: 'No se pudo eliminar la versión' }); }
@@ -648,7 +620,7 @@ const respuesta = await apiFetch('/api/rag/categorias', {
     <section>
       <span className="dashboard-eyebrow">Contenido para IA</span>
       <h1>Archivos</h1>
-      <p>Cualquier usuario activo puede subir archivos. Se indexan PDF, Word, Excel, PowerPoint, Visio y texto. No se permiten ejecutables ni scripts. Los archivos eliminados pasan a la papelera por 30 días y dejan de estar disponibles para la IA.</p>
+      <p>Cualquier usuario activo puede subir archivos. La IA lee PDF, Word (.docx), Excel (.xlsx), PowerPoint (.pptx), Visio (.vsdx) y texto; los formatos antiguos (.doc, .xls, .ppt) e imágenes se guardan, pero la IA no los lee. No se permiten ejecutables ni scripts. Los archivos eliminados pasan a la papelera por 30 días y dejan de estar disponibles para la IA.</p>
       <input
         ref={inputActualizacionRef}
         type="file"
@@ -941,7 +913,7 @@ const respuesta = await apiFetch('/api/rag/categorias', {
                               {activa && <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--color-success-text)' }}>Activa</span>}
                             </div>
                             <div style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 4, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                              <span><FiClock style={{ verticalAlign: 'middle' }} /> {formatearFechaVersion(version.fechaCreacion)}</span>
+                              <span><FiClock style={{ verticalAlign: 'middle' }} /> {formatearFecha(version.fechaCreacion)}</span>
                               <span>{formatearTamano(version.tamano || 0)}</span>
                             </div>
                           </div>

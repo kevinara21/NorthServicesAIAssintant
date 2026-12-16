@@ -4,7 +4,9 @@ import {
   FiBookOpen,
   FiFolder,
   FiChevronRight,
+  FiDownload,
   FiExternalLink,
+  FiGlobe,
   FiHome,
   FiLogOut,
   FiMenu,
@@ -20,9 +22,10 @@ import {
 } from 'react-icons/fi';
 import { FaRobot } from 'react-icons/fa';
 import { LuCog, LuGauge, LuLightbulb, LuMonitorPlay, LuSatelliteDish } from 'react-icons/lu';
-import { SiGoogledrive } from 'react-icons/si';
+import { SiClaude, SiGoogledrive } from 'react-icons/si';
 import { apiFetch } from '../services/api';
 import ThemeToggle from './common/ThemeToggle';
+import ContadorSesion from './common/ContadorSesion';
 import AvisosAsistente, { guardarAvisosActivos, leerAvisosActivos } from './AvisosAsistente';
 import useFotoPerfil from '../hooks/useFotoPerfil';
 
@@ -47,7 +50,7 @@ const cargandoVista = <div className="dashboard-view-loading">Cargando…</div>;
 const normalizarRol = (rol = '') =>
   rol.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-export default function Dashboard({ usuario, token, onLogout, tiempoSesionTexto, onUsuarioActualizado, notificacionesVivas = [], onMarcarNotificacionesLeidas, onLimpiarNotificacionesVivas }) {
+export default function Dashboard({ usuario, token, onLogout, inicioSesion, onUsuarioActualizado, notificacionesVivas = [], onMarcarNotificacionesLeidas, onLimpiarNotificacionesVivas }) {
 const [vistaActiva, setVistaActiva] = useState('inicio');
   // Permisos que resuelve el backend para este usuario. Starlink es un
   // módulo independiente (no una categoría de documentos) y se habilita
@@ -181,43 +184,45 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const opcionesPrincipales = [
     { id: 'inicio', label: 'Inicio', icon: FiHome, desc: 'Resumen y accesos rápidos.' },
     ...(esAdministrador || puedeUsarRecursos
-      ? [{ id: 'recursos', label: 'Recursos', icon: FiBookOpen, desc: 'Software y manuales de la empresa.' }]
+      ? [{ id: 'recursos', label: 'Recursos', icon: FiBookOpen, desc: 'Software y manuales corporativos.' }]
       : []),
     ...(esAdministrador || puedeUsarArchivos
       ? [
-        { id: 'archivos', label: 'Archivos', icon: FiFolder, desc: 'Documentos de tus categorías asignadas.' },
-        { id: 'papelera', label: 'Papelera', icon: FiTrash2, desc: 'Archivos eliminados que puedes restaurar.' },
+        { id: 'archivos', label: 'Archivos', icon: FiFolder, desc: 'Documentos de tus categorías.' },
+        { id: 'papelera', label: 'Papelera', icon: FiTrash2, desc: 'Archivos eliminados para restaurar.' },
       ]
       : []),
-    { id: 'perfil', label: 'Perfil', icon: FiUser, desc: 'Tus datos, contraseña y sesión.' },
+    { id: 'perfil', label: 'Perfil', icon: FiUser, desc: 'Datos, contraseña y sesión.' },
+    // No cambia de vista: abre la ventana del buzón anónimo (ver `accion`).
+    { id: 'sugerir', label: 'Sugerir una mejora', icon: LuLightbulb, desc: 'Ideas anónimas para mejorar.', accion: () => setSugerenciaAbierta(true) },
     { id: 'informacion-sistema', label: 'Acerca de', icon: FiInfo, desc: 'Propósito, tecnologías y créditos.' },
   ];
 
   // Starlink se mantiene como módulo independiente y solo aparece si el
 // backend autoriza el rol. El Administrador siempre lo tiene.
   const opcionesAdmin = [
-    { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales al repositorio.' },
-    { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de las cuentas.' },
-    { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield, desc: 'Categorías, permisos y sincronización.' },
+    { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales.' },
+    { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de cuentas.' },
+    { id: 'conocimiento', label: 'Permisos de la IA', icon: FiShield, desc: 'Categorías por rol y sincronización.' },
     ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales.' }] : []),
     { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas y descargas registradas.' },
   ];
 
   const accesosAdmin = [
-    { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales al repositorio.' },
-    { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de las cuentas.' },
-    { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield, desc: 'Categorías, permisos y sincronización de la IA.' },
-    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales Starlink.' }] : []),
-    { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas al asistente y descargas registradas.' },
+    { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales.' },
+    { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de cuentas.' },
+    { id: 'conocimiento', label: 'Permisos de la IA', icon: FiShield, desc: 'Categorías por rol y sincronización.' },
+    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales.' }] : []),
+    { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas y descargas registradas.' },
   ];
 
   // Módulos que un rol NO administrador puede gestionar cuando el
-  // Administrador se los habilita en "Conocimiento y roles". Se muestran en
+  // Administrador se los habilita en "Permisos de la IA". Se muestran en
   // la sección "Administración" de la barra lateral, no en el menú general.
   const opcionesAdminRol = [
 
     ...(puedeUsarStarlink
-      ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales Starlink.' }]
+      ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales.' }]
       : []),
   ];
 
@@ -258,8 +263,10 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
               <h1>Bienvenid@, {usuario?.nombre || 'usuario'}</h1>
               <h3 className="dashboard-home-title">Tus herramientas</h3>
               <div className="dashboard-quick-links">
-                {opcionesPrincipales.slice(1).map(({ id, label, desc, icon: Icon }) => (
-                  <button type="button" key={id} onClick={() => cambiarVista(id)}>
+                {opcionesPrincipales.slice(1).map((opcion) => {
+                  const { id, label, desc, icon: Icon } = opcion;
+                  return (
+                  <button type="button" key={id} onClick={() => abrirOpcion(opcion)}>
                     <span className="dashboard-quick-icon"><Icon aria-hidden="true" /></span>
                     <span className="dashboard-quick-text">
                       <strong>{label}</strong>
@@ -267,7 +274,8 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                     </span>
                     <FiChevronRight aria-hidden="true" />
                   </button>
-                ))}
+                  );
+                })}
               </div>
               {(esAdministrador || opcionesAdminRol.length > 0) && (
                 <div className="dashboard-admin">
@@ -288,15 +296,19 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
               )}
             </div>
             <aside className="company-pages">
-              <span className="dashboard-eyebrow">Accesos y sugerencias</span>
-              <div className="company-overview">
-                <span className="company-overview-label">North Services &amp; Rental Tools</span>
-                <p>Desde 2009, desarrollamos servicios de Perforación Direccional, SlickLine, Fluidos de Perforación, Cementación, Fractura y Acidificación para proyectos exigentes en la región.</p>
-                <a href="https://northservices.com.pe/" target="_blank" rel="noreferrer">
-                  Página oficial
-                  <FiExternalLink aria-hidden="true" />
-                </a>
-              </div>
+              <span className="dashboard-eyebrow">Accesos</span>
+              {/* Toda la tarjeta lleva a la página oficial, igual que los
+                  demás accesos (antes tenía un enlace "Página oficial" aparte). */}
+              <a className="company-overview company-overview--enlace" href="https://northservices.com.pe/" target="_blank" rel="noreferrer">
+                <span className="company-overview-icono"><FiGlobe aria-hidden="true" /></span>
+                <span className="company-overview-contenido">
+                  <span className="company-overview-cabecera">
+                    <span className="company-overview-label">North Services &amp; Rental Tools</span>
+                    <FiExternalLink aria-hidden="true" />
+                  </span>
+                  <p>Desde 2009, desarrollamos servicios de Perforación Direccional, SlickLine, Fluidos de Perforación, Cementación, Fractura y Acidificación para proyectos exigentes en la región.</p>
+                </span>
+              </a>
               <div className="company-inventory-links">
                 {/* Enlace global: se muestra siempre, aunque el Administrador
                     haya deshabilitado Drive para el asistente. */}
@@ -308,6 +320,24 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                   </span>
                   <FiExternalLink aria-hidden="true" />
                 </a>
+                {/* Claude (cuenta Team de la empresa): para preguntas que
+                    exigen análisis, que el asistente no hace. Son los mismos
+                    enlaces que ofrece el chat en esas consultas. */}
+                <div className="acceso-claude">
+                  <span className="acceso-icono"><SiClaude aria-hidden="true" /></span>
+                  <span className="acceso-texto">
+                    <strong>Claude</strong>
+                    <small>Para análisis avanzados de información, interpretación de datos, elaboración de informes y revisión de documentos técnicos e imágenes. Utiliza la cuenta Team de la empresa.</small>
+                    <span className="acceso-claude__enlaces">
+                      <a href="https://claude.ai/new" target="_blank" rel="noreferrer">
+                        <FiExternalLink aria-hidden="true" /> Abrir en el navegador
+                      </a>
+                      <a href="https://claude.ai/redirect/claude_com.v1.480bfc24-a60c-4332-ac60-9d508ea4efdc/api/desktop/win32/x64/setup/latest/redirect" target="_blank" rel="noreferrer">
+                        <FiDownload aria-hidden="true" /> Descargar
+                      </a>
+                    </span>
+                  </span>
+                </div>
                 <a href="https://northservices.com.pe/inventorymwd/" target="_blank" rel="noreferrer">
                   <span className="acceso-icono"><LuGauge aria-hidden="true" /></span>
                   <span className="acceso-texto">
@@ -332,14 +362,6 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                   </span>
                   <FiChevronRight aria-hidden="true" />
                 </button>
-                <button type="button" className="company-inventory-link-button" onClick={() => setSugerenciaAbierta(true)}>
-                  <span className="acceso-icono"><LuLightbulb aria-hidden="true" /></span>
-                  <span className="acceso-texto">
-                    <strong>Sugerir una mejora</strong>
-                    <small>Envía de forma anónima una idea para mejorar el sistema</small>
-                  </span>
-                  <FiChevronRight aria-hidden="true" />
-                </button>
               </div>
             </aside>
           </section>
@@ -347,17 +369,31 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
     }
   };
 
-  const renderOpciones = (opciones) => opciones.map(({ id, label, icon: Icon }) => (
+  // Una opción con `accion` (p. ej. Sugerir una mejora) abre una ventana en
+  // lugar de cambiar de vista.
+  const abrirOpcion = ({ id, accion }) => {
+    if (accion) {
+      accion();
+      setMenuAbierto(false);
+      return;
+    }
+    cambiarVista(id);
+  };
+
+  const renderOpciones = (opciones) => opciones.map((opcion) => {
+    const { id, label, icon: Icon } = opcion;
+    return (
     <button
       type="button"
       key={id}
       className={`dashboard-nav-item ${vistaActiva === id ? 'active' : ''}`}
-      onClick={() => cambiarVista(id)}
+      onClick={() => abrirOpcion(opcion)}
     >
       <Icon aria-hidden="true" />
       <span>{label}</span>
     </button>
-  ));
+    );
+  });
 
   return (
     <div className="dashboard-shell">
@@ -397,7 +433,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
         <div className="dashboard-sidebar-footer">
           <button type="button" className="dashboard-logout" onClick={onLogout}>
             <FiLogOut aria-hidden="true" />
-            <span>Cerrar Sesión - {tiempoSesionTexto || '180:00'} min</span>
+            <span>Cerrar Sesión - <ContadorSesion inicioSesion={inicioSesion} /> min</span>
           </button>
         </div>
       </aside>
@@ -460,7 +496,10 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
           </div>
         </header>
         <div className="dashboard-view">
-          <Suspense fallback={cargandoVista}>{renderVista()}</Suspense>
+          {/* La clave reinicia la animación de entrada en cada cambio de sección. */}
+          <div className="vista-entrada" key={vistaActiva}>
+            <Suspense fallback={cargandoVista}>{renderVista()}</Suspense>
+          </div>
         </div>
       </main>
 

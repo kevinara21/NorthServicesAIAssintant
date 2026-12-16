@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { FiEdit2, FiExternalLink, FiLink, FiMonitor, FiTrash2, FiX } from 'react-icons/fi';
-import { apiFetch } from '../services/api';
+import { apiJson } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 
 function formatearFecha(valor) {
@@ -37,9 +37,7 @@ export default function MonitoreoPozos({ token, usuario, onCerrar }) {
 
   const cargarEnlaces = async () => {
     try {
-      const respuesta = await apiFetch('/api/monitoreo', { headers: { Authorization: `Bearer ${token}` } });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudieron cargar los enlaces.');
+      const data = await apiJson('/api/monitoreo', { token, mensajeError: 'No se pudieron cargar los enlaces.' });
       setEnlaces(data.enlaces || []);
     } catch (error) {
       notificarError(error.message, { titulo: 'No se pudieron cargar los enlaces' });
@@ -78,13 +76,12 @@ export default function MonitoreoPozos({ token, usuario, onCerrar }) {
     setCargando(true);
     try {
       const esEdicion = Boolean(editandoId);
-      const respuesta = await apiFetch(esEdicion ? `/api/monitoreo/${editandoId}` : '/api/monitoreo', {
+      await apiJson(esEdicion ? `/api/monitoreo/${editandoId}` : '/api/monitoreo', {
         method: esEdicion ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ nombrePozo: nombrePozo.trim(), lote: lote.trim(), descripcion: descripcion.trim(), link: link.trim() }),
+        token,
+        cuerpo: { nombrePozo: nombrePozo.trim(), lote: lote.trim(), descripcion: descripcion.trim(), link: link.trim() },
+        mensajeError: 'No se pudo guardar el enlace.',
       });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo guardar el enlace.');
       notificarExito(esEdicion ? 'Transmisión actualizada correctamente.' : 'Transmisión publicada correctamente.', { titulo: 'Monitoreo remoto' });
       setEditandoId(null); setNombrePozo(''); setLote(''); setDescripcion(''); setLink('');
       await cargarEnlaces();
@@ -117,9 +114,7 @@ export default function MonitoreoPozos({ token, usuario, onCerrar }) {
     setConfirmacion({ visible: false, item: null });
     if (!item) return;
     try {
-      const respuesta = await apiFetch(`/api/monitoreo/${item.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
-      const data = await respuesta.json();
-      if (!respuesta.ok) throw new Error(data.error || 'No se pudo eliminar el enlace.');
+      const data = await apiJson(`/api/monitoreo/${item.id}`, { method: 'DELETE', token, mensajeError: 'No se pudo eliminar el enlace.' });
       setEnlaces((actual) => actual.filter((enlace) => enlace.id !== item.id));
       notificarExito(data.mensaje, { titulo: 'Enlace eliminado' });
     } catch (error) {

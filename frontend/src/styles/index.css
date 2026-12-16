@@ -1,4 +1,5 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+/* Las fuentes de Google se cargan con <link> en index.html (en paralelo),
+   no con @import, que bloqueaba el primer pintado hasta descargar el CSS. */
 @import url('./App.css');
 @import url('./auth.css');
 
@@ -379,16 +380,6 @@ img {
   max-width: 100%;
   height: auto;
   display: block;
-}
-
-/* ========== REUSABLE CONTAINER ========== */
-.container {
-  width: 100%;
-  max-width: var(--site-max-width);
-  margin-left: auto;
-  margin-right: auto;
-  padding-left: 1.5rem;
-  padding-right: 1.5rem;
 }
 
 /* ========== FOCUS STATES ========== */

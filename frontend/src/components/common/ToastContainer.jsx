@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import { useState } from 'react';
 import {
   FiCheckCircle,
   FiAlertCircle,
@@ -13,9 +13,6 @@ function ToastItem({ notificacion, onCerrar }) {
   const conAvance = tipo === 'proceso' && typeof progreso === 'number';
   const [saliendo, setSaliendo] = useState(false);
   const [pausado, setPausado] = useState(false);
-  const [tiempoRestante, setTiempoRestante] = useState(duracion);
-  const inicioRef = useRef(Date.now());
-  const timerRef = useRef(null);
 
   const iniciarCierre = () => {
     if (alCerrar) alCerrar();
@@ -25,29 +22,9 @@ function ToastItem({ notificacion, onCerrar }) {
     }, 280); // Duración de animación de salida
   };
 
-  useEffect(() => {
-    if (duracion <= 0) return;
-
-    let intervalo = null;
-
-    if (!pausado) {
-      const step = 50;
-      intervalo = setInterval(() => {
-        setTiempoRestante((prev) => {
-          if (prev <= step) {
-            clearInterval(intervalo);
-            iniciarCierre();
-            return 0;
-          }
-          return prev - step;
-        });
-      }, step);
-    }
-
-    return () => {
-      if (intervalo) clearInterval(intervalo);
-    };
-  }, [pausado, duracion]);
+  // La cuenta atrás es una animación CSS de la barra (se pausa sola al pasar
+  // el ratón) y el aviso se cierra al terminar. Antes un setInterval de 50 ms
+  // redibujaba cada aviso 20 veces por segundo.
 
   const obtenerIcono = () => {
     switch (tipo) {
@@ -82,8 +59,6 @@ function ToastItem({ notificacion, onCerrar }) {
         return 'Notificación';
     }
   };
-
-  const porcentaje = duracion > 0 ? (tiempoRestante / duracion) * 100 : 0;
 
   return (
     <div
@@ -130,8 +105,12 @@ function ToastItem({ notificacion, onCerrar }) {
       {duracion > 0 && (
         <div className="toast-progress-track">
           <div
-            className="toast-progress-bar"
-            style={{ width: `${porcentaje}%` }}
+            className="toast-progress-bar toast-progress-bar--tiempo"
+            style={{
+              animationDuration: `${duracion}ms`,
+              animationPlayState: pausado ? 'paused' : 'running',
+            }}
+            onAnimationEnd={() => { if (!saliendo) iniciarCierre(); }}
           />
         </div>
       )}

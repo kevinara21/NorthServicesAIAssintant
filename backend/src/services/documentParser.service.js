@@ -1,5 +1,8 @@
 'use strict';
 
+const { PDFDocument } = require('pdf-lib');
+const { obtenerClavesGemini } = require('../utils/gemini');
+
 // ============================================================
 // PARSING ESTRUCTURADO DE DOCUMENTOS (PDF -> MARKDOWN)
 // ============================================================
@@ -40,9 +43,9 @@
 // ------------------------------------------------------------
 
 // Cadena de fallback por prioridad. `gemini-3.1-flash-lite` va primero porque
-// ha dado resultados de parsing adecuados y estables; `gemini-3.8-flash` y
-// `gemini-2.5-flash` quedan como respaldo. Se puede sobrescribir con
-// GEMINI_PARSER_MODELOS.
+// `gemini-3.8-flash` suele agotar el tiempo de espera por alta demanda y
+// retrasaba cada publicación; 3.8-flash y 2.5-flash quedan como respaldo.
+// Se puede sobrescribir con GEMINI_PARSER_MODELOS.
 const MODELOS_POR_DEFECTO = [
   'gemini-3.1-flash-lite',
   'gemini-3.8-flash',
@@ -79,16 +82,6 @@ function retardoBackoff(reintento) {
   return base + Math.floor(Math.random() * BACKOFF_JITTER_MS);
 }
 
-function esClaveOpenAI(clave) {
-  return /^sk-/.test(String(clave || '').trim());
-}
-
-function obtenerClavesGemini() {
-  return [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEY_FALLBACK]
-    .filter(Boolean)
-    .filter((clave) => !esClaveOpenAI(clave));
-}
-
 function modelosParser() {
   const propios = String(process.env.GEMINI_PARSER_MODELOS || '')
     .split(',')
@@ -116,17 +109,49 @@ function parserHabilitado() {
   return String(process.env.PARSER_ESTRUCTURADO || '').toLowerCase() !== 'off';
 }
 
+// PDFs largos: por encima de este número de páginas se parsean por tramos.
+// 41 páginas (COMPASS) pasan enteras; 198 (Capacitación de Operadores)
+// agotaban el tiempo de espera de todos los modelos.
+//   GEMINI_PARSER_UMBRAL_PAGINAS=40     a partir de cuántas páginas se divide
+//   GEMINI_PARSER_PAGINAS_POR_TRAMO=12  páginas de cada tramo
+//   GEMINI_PARSER_TRAMOS_PARALELOS=3    tramos en vuelo a la vez
+function enteroEnv(nombre, porDefecto) {
+  const valor = Number(process.env[nombre]);
+  return Number.isInteger(valor) && valor > 0 ? valor : porDefecto;
+}
+
+function umbralPaginasTramos() {
+  return enteroEnv('GEMINI_PARSER_UMBRAL_PAGINAS', 40);
+}
+
+function paginasPorTramo() {
+  return enteroEnv('GEMINI_PARSER_PAGINAS_POR_TRAMO', 12);
+}
+
+function tramosParalelos() {
+  return enteroEnv('GEMINI_PARSER_TRAMOS_PARALELOS', 3);
+}
+
 // ------------------------------------------------------------
 // PROMPT
 // ------------------------------------------------------------
 
 // El prompt pide transcripción, no resumen: cualquier resumen perdería
 // justamente las filas de torque y de presión que el RAG necesita responder.
-function construirPrompt(nombreArchivo) {
+function construirPrompt(nombreArchivo, tramo = null) {
+  const avisoTramo = tramo
+    ? [
+      `IMPORTANTE: el PDF adjunto es solo el tramo de las páginas ${tramo.desde} a ${tramo.hasta} de un documento de ${tramo.total} páginas.`,
+      'Transcribe únicamente estas páginas. Si el tramo empieza a mitad de una sección o de una tabla, continúa',
+      'desde ahí sin inventar títulos que no aparezcan en estas páginas, y sin resumir lo que vendría antes o después.',
+      '',
+    ]
+    : [];
   return [
     'Eres un parser de documentos técnicos de perforación direccional (MWD/LWD).',
     'Convierte el PDF adjunto ("' + String(nombreArchivo || 'documento.pdf') + '") en Markdown ESTRUCTURADO.',
     '',
+    ...avisoTramo,
     'REGLAS OBLIGATORIAS:',
     '1. Transcribe TODO el contenido. No resumas, no parafrasees, no inventes nada que no esté en el documento.',
     '2. Jerarquía: # para capítulos, ## para secciones, ### para subsecciones. Usa la numeración original (1, 1.1, 1.1.2).',
@@ -142,6 +167,13 @@ function construirPrompt(nombreArchivo) {
     '6. Figuras, diagramas y gráficos: descríbelos con detalle entre corchetes:',
     '   [Diagrama: <qué muestra, sus nodos/etapas y los valores visibles>]',
     '   Incluye los rótulos y los números que se lean en la figura.',
+    '6b. Capturas de pantalla de software (formularios, ventanas, cuadros de diálogo como los de COMPASS o WELLPLAN):',
+    '   NO basta con describirlas. Transcribe CADA campo visible con su valor y unidad, uno por línea:',
+    '   [Captura: <nombre de la ventana o panel>',
+    '   - <Campo>: <valor> <unidad>',
+    '   - <Campo>: <valor> <unidad>]',
+    '   Los campos señalados con recuadros, flechas o resaltados son los que explica el paso: no los omitas jamás',
+    '   y colócalos junto al paso que los menciona. Si un campo está vacío, escribe "(vacío)".',
     '7. Números y tablas son críticos: si un valor es ilegible, escribe [ilegible] en su lugar. Nunca lo deduzcas.',
     '8. Si el documento trae el número de página explícito en el encabezado o el pie',
     '   (por ejemplo "Página 3 de 9"), inserta exactamente <!-- página N --> en ese punto del texto.',
@@ -285,19 +317,102 @@ async function parsearPdfAMarkdown({ buffer, nombreArchivo = 'documento.pdf' } =
   if (!parserHabilitado()) throw new Error('Parser estructurado deshabilitado (PARSER_ESTRUCTURADO=off).');
   if (!buffer || !buffer.length) throw new Error('El PDF está vacío.');
 
-  const limite = maxPdfBytes();
-  if (buffer.length > limite) {
-    throw new Error(
-      `El PDF pesa ${(buffer.length / 1048576).toFixed(1)} MB y supera el límite de ${(limite / 1048576).toFixed(0)} MB del parser multimodal.`
-    );
-  }
-
   const claves = obtenerClavesGemini();
   if (!claves.length) throw new Error('GEMINI_API_KEY no está configurada.');
 
+  const tramos = await dividirEnTramos(buffer);
+  const limite = maxPdfBytes();
+  const excedido = tramos.find((tramo) => tramo.buffer.length > limite);
+  if (excedido) {
+    throw new Error(
+      `${tramos.length > 1 ? `El tramo de páginas ${excedido.desde}-${excedido.hasta}` : 'El PDF'} pesa ${(excedido.buffer.length / 1048576).toFixed(1)} MB y supera el límite de ${(limite / 1048576).toFixed(0)} MB del parser multimodal.`
+    );
+  }
+
+  if (tramos.length === 1) {
+    const resultado = await parsearConCadena({
+      b64: buffer.toString('base64'),
+      prompt: construirPrompt(nombreArchivo),
+      claves,
+    });
+    return { ...resultado, fuente: 'gemini-markdown' };
+  }
+
+  // Manuales largos (p. ej. 198 páginas): una sola petición agota el tiempo
+  // de espera en todos los modelos y el documento caía entero a pdf2json, sin
+  // figuras ni tablas. Cada tramo se parsea por separado, con su propia
+  // cadena de modelos y reintentos, y luego se unen en orden. Si un tramo
+  // falla, falla el documento: el caller cae a pdf2json en vez de indexar
+  // un manual con huecos.
+  const total = tramos[tramos.length - 1].hasta;
+  console.log(`[PARSER] ${nombreArchivo}: ${total} páginas en ${tramos.length} tramos.`);
+  const resultados = new Array(tramos.length);
+  let siguiente = 0;
+  const trabajador = async () => {
+    while (siguiente < tramos.length) {
+      const indice = siguiente;
+      siguiente += 1;
+      const tramo = tramos[indice];
+      const etiqueta = `páginas ${tramo.desde}-${tramo.hasta}`;
+      resultados[indice] = await parsearConCadena({
+        b64: tramo.buffer.toString('base64'),
+        prompt: construirPrompt(nombreArchivo, { desde: tramo.desde, hasta: tramo.hasta, total }),
+        claves,
+        etiqueta,
+      });
+      console.log(`[PARSER] Tramo ${indice + 1}/${tramos.length} (${etiqueta}) listo con ${resultados[indice].modelo}.`);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(tramosParalelos(), tramos.length) }, trabajador));
+
+  const modelos = [...new Set(resultados.map((resultado) => resultado.modelo))];
+  const usage = resultados.reduce((suma, { usage: uso }) => {
+    if (!uso) return suma;
+    for (const [campo, valor] of Object.entries(uso)) {
+      if (typeof valor === 'number') suma[campo] = (suma[campo] || 0) + valor;
+    }
+    return suma;
+  }, {});
+
+  return {
+    markdown: resultados.map((resultado) => resultado.markdown).join('\n\n'),
+    modelo: modelos.join(', '),
+    fuente: 'gemini-markdown',
+    usage,
+    tramos: tramos.length,
+  };
+}
+
+// Divide el PDF en tramos de páginas si supera el umbral. Si no se puede
+// leer con pdf-lib (cifrado, dañado), se manda entero como antes.
+async function dividirEnTramos(buffer) {
+  let original;
+  try {
+    original = await PDFDocument.load(buffer, { ignoreEncryption: true });
+  } catch (error) {
+    console.warn(`[PARSER] No se pudo leer el PDF para dividirlo (${error.message}); se envía entero.`);
+    return [{ buffer, desde: 1, hasta: null }];
+  }
+
+  const total = original.getPageCount();
+  const porTramo = paginasPorTramo();
+  if (total <= umbralPaginasTramos()) return [{ buffer, desde: 1, hasta: total }];
+
+  const tramos = [];
+  for (let desde = 0; desde < total; desde += porTramo) {
+    const hasta = Math.min(desde + porTramo, total);
+    const nuevo = await PDFDocument.create();
+    const paginas = await nuevo.copyPages(original, Array.from({ length: hasta - desde }, (_, i) => desde + i));
+    paginas.forEach((pagina) => nuevo.addPage(pagina));
+    tramos.push({ buffer: Buffer.from(await nuevo.save()), desde: desde + 1, hasta });
+  }
+  return tramos;
+}
+
+// Recorre la cadena de modelos para UN envío (el PDF entero o un tramo).
+async function parsearConCadena({ b64, prompt, claves, etiqueta = '' }) {
   const cadena = modelosParser();
-  const b64 = buffer.toString('base64');
-  const prompt = construirPrompt(nombreArchivo);
+  const prefijo = etiqueta ? ` (${etiqueta})` : '';
   const inicio = Date.now();
   const presupuestoMs = cadenaTimeoutMs();
   const porIntentoMs = intentoTimeoutMs();
@@ -309,7 +424,7 @@ async function parsearPdfAMarkdown({ buffer, nombreArchivo = 'documento.pdf' } =
   for (const [posicion, modelo] of cadena.entries()) {
     if (Date.now() - inicio >= presupuestoMs) break;
 
-    console.log(`[PARSER] Modelo ${posicion + 1}/${cadena.length}: ${modelo}`);
+    console.log(`[PARSER] Modelo ${posicion + 1}/${cadena.length}: ${modelo}${prefijo}`);
 
     let reintentos = 0;
 
@@ -336,11 +451,11 @@ async function parsearPdfAMarkdown({ buffer, nombreArchivo = 'documento.pdf' } =
           throw corto;
         }
 
-        return { markdown: limpio, modelo, fuente: 'gemini-markdown', usage };
+        return { markdown: limpio, modelo, usage };
       } catch (error) {
         ultimoError = error;
         if (esErrorTransitorio(error)) algunFalloTransitorio = true;
-        console.warn(`[PARSER] ${error.message}`);
+        console.warn(`[PARSER] ${error.message}${prefijo}`);
 
         // Error permanente (404 de un modelo retirado, contenido bloqueado,
         // respuesta demasiado corta): no se gastan reintentos y se pasa al
@@ -650,6 +765,5 @@ module.exports = {
   parsearPdfAMarkdown,
   dividirMarkdownEnBloques,
   textoPlanoAFragmentos,
-  construirPrompt,
   parserHabilitado
 };

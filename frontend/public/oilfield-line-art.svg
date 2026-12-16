@@ -1,24 +1,79 @@
 <svg width="620" height="360" viewBox="0 0 620 360" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <g stroke="#173F3B" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M42 318H588" opacity=".28"/>
-    <path d="M68 318C116 295 150 292 194 310C240 329 278 322 326 304C378 284 416 294 458 313C502 333 541 325 578 307" opacity=".2"/>
-    <path d="M126 286L166 82L205 286" opacity=".8"/>
-    <path d="M139 218H192M145 181H185M151 145H178M157 111H171" opacity=".55"/>
-    <path d="M149 82H184" opacity=".75"/>
-    <path d="M166 82V48" opacity=".55"/>
-    <path d="M154 48H178" opacity=".55"/>
-    <path d="M166 48L145 28M166 48L187 28" opacity=".55"/>
-    <path d="M164 286V318M188 286V318" opacity=".7"/>
-    <path d="M78 285H244L285 302H110L78 285Z" fill="#D29D40" fill-opacity=".1" opacity=".85"/>
-    <path d="M242 275L442 214" stroke="#A92C2F" stroke-width="7" opacity=".8"/>
-    <path d="M425 207L492 227L442 250L425 207Z" fill="#A92C2F" fill-opacity=".1" opacity=".85"/>
-    <path d="M462 238L493 302" opacity=".65"/>
-    <path d="M488 302V318" opacity=".65"/>
-    <path d="M440 250L418 318M493 302L542 318" opacity=".55"/>
-    <path d="M257 276L276 241L306 256L293 292" fill="#173F3B" fill-opacity=".08" opacity=".8"/>
-    <path d="M276 241L302 228L328 246L306 256" fill="#173F3B" fill-opacity=".08" opacity=".8"/>
-    <path d="M302 228L318 210" opacity=".65"/>
-    <circle cx="444" cy="233" r="13" opacity=".7"/>
-    <path d="M444 220V246M431 233H457" opacity=".5"/>
+  <!-- Escena de campo petrolero en línea fina: torre de perforación, balancín
+       (mismo diseño que el cargador), cabezal de pozo, tubería, tanques y un
+       camino de tierra con una camioneta de servicio.
+       Se usa como marca de agua del fondo, por eso es tenue y sin relleno. -->
+  <g stroke="#173F3B" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Suelo -->
+    <path d="M24 318H600" opacity=".35"/>
+
+    <!-- Camino de tierra que cruza el campo, con huellas de neumáticos -->
+    <g opacity=".45">
+      <path d="M16 334Q170 326 320 332T604 330"/>
+      <path d="M8 356Q170 347 320 354T612 352"/>
+      <path d="M40 344Q170 337 320 343T590 341" stroke-dasharray="10 12" opacity=".6"/>
+    </g>
+
+    <!-- Torre de perforación -->
+    <g opacity=".75">
+      <path d="M100 300L132 78M180 300L148 78"/>
+      <path d="M128 78H152M132 78V68H148V78M140 68V56"/>
+      <path d="M104 270H176M111 222H169M117 174H163M124 126H156"/>
+      <path d="M104 270L169 222M176 270L111 222M111 222L163 174M169 222L117 174M117 174L156 126M163 174L124 126" opacity=".55"/>
+      <path d="M84 300H198V308H84Z" fill="#D29D40" fill-opacity=".12"/>
+      <path d="M92 308V318M190 308V318"/>
+      <path d="M198 304L222 318" opacity=".6"/>
+    </g>
+
+    <!-- Balancín -->
+    <g>
+      <path d="M328 300H476V310H328Z" opacity=".55"/>
+      <path d="M352 300L382 196L412 300M364 258H400" opacity=".75"/>
+      <path d="M452 202V248" opacity=".7"/>
+      <path d="M440 300L452 270L464 300" opacity=".6"/>
+      <path d="M428 270A24 24 0 0 0 476 270Z" fill="#A92C2F" fill-opacity=".12" stroke="#A92C2F" opacity=".7"/>
+      <path d="M452 270V248" opacity=".7"/>
+      <circle cx="452" cy="270" r="4.5" opacity=".75"/>
+      <circle cx="452" cy="248" r="3" opacity=".75"/>
+      <g>
+        <path d="M300 190H458V202H300Z" stroke="#A92C2F" fill="#A92C2F" fill-opacity=".12" opacity=".85"/>
+        <path d="M310 182H292Q270 186 270 210V232H292V210Q292 198 310 198Z" stroke="#A92C2F" fill="#A92C2F" fill-opacity=".12" opacity=".85"/>
+      </g>
+      <circle cx="382" cy="196" r="6" opacity=".8"/>
+      <path d="M281 232V288" opacity=".7"/>
+    </g>
+
+    <!-- Cabezal de pozo y tubería hacia los tanques -->
+    <g opacity=".7">
+      <path d="M272 288H290V318H272Z"/>
+      <path d="M268 288H294"/>
+      <path d="M290 304H500" opacity=".7"/>
+      <path d="M330 304V310M410 304V310" opacity=".5"/>
+    </g>
+
+    <!-- Tanques de almacenamiento -->
+    <g opacity=".7">
+      <path d="M500 252V318H550V252" fill="#D29D40" fill-opacity=".1"/>
+      <path d="M500 252Q525 238 550 252"/>
+      <path d="M500 274H550M500 296H550" opacity=".4"/>
+      <path d="M540 254V318M546 254V318M540 266H546M540 280H546M540 294H546M540 308H546" opacity=".55"/>
+      <path d="M558 276V318H598V276" fill="#D29D40" fill-opacity=".1"/>
+      <path d="M558 276Q578 265 598 276"/>
+      <path d="M558 297H598" opacity=".4"/>
+    </g>
+
+    <!-- Camioneta de servicio en el camino. Va en primer plano, así que se
+         dibuja más grande que a escala real para dar profundidad. -->
+    <g transform="translate(16 352) scale(1.45)" stroke-width="1.8">
+      <path d="M2 -12V-26H46V-42H70L82 -26H94Q98 -26 98 -22V-12Z" fill="#EEF1F0" opacity=".95"/>
+      <path d="M4 -19H96" stroke="#A92C2F" stroke-width="3" opacity=".7"/>
+      <path d="M51 -39H68L77 -28H51Z" fill="#173F3B" fill-opacity=".08" opacity=".7"/>
+      <path d="M46 -26V-12M2 -26H46" opacity=".5"/>
+      <path d="M94 -22H98" opacity=".7"/>
+      <circle cx="22" cy="-9" r="8" fill="#EEF1F0" opacity=".95"/>
+      <circle cx="78" cy="-9" r="8" fill="#EEF1F0" opacity=".95"/>
+      <circle cx="22" cy="-9" r="2.5" opacity=".7"/>
+      <circle cx="78" cy="-9" r="2.5" opacity=".7"/>
+    </g>
   </g>
 </svg>

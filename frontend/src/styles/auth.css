@@ -656,20 +656,6 @@
   transform: translateY(-1px);
 }
 
-.auth-recovery-message {
-  margin: 3px 0 0;
-  padding: 8px 11px;
-  background: var(--color-danger-soft);
-  border-left: 3px solid #DD2226;
-  border-radius: 5px;
-  color: var(--color-primary-text);
-  font-size: 12px;
-  font-weight: 600;
-  text-align: left;
-  line-height: 1.35;
-  animation: authSlideDownFade 0.2s ease both;
-}
-
 /* ========== RESPONSIVENESS ========== */
 @media (max-width: 560px) {
   .auth-viewport {

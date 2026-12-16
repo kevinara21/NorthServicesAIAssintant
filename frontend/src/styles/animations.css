@@ -13,59 +13,6 @@
   }
 }
 
-@keyframes fadeInUp {
-  from {
-    opacity: 0;
-    transform: translateY(30px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes fadeInDown {
-  from {
-    opacity: 0;
-    transform: translateY(-30px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes slideInLeft {
-  from {
-    opacity: 0;
-    transform: translateX(-40px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-@keyframes slideInRight {
-  from {
-    opacity: 0;
-    transform: translateX(40px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
-}
-
-@keyframes pulseGlow {
-  0%, 100% {
-    box-shadow: 0 0 15px rgba(221, 34, 38, 0.2);
-  }
-  50% {
-    box-shadow: 0 0 35px rgba(221, 34, 38, 0.5);
-  }
-}
-
 @keyframes scaleIn {
   from {
     opacity: 0;
@@ -85,159 +32,6 @@
   to {
     opacity: 1;
     transform: translateY(0);
-  }
-}
-
-@keyframes bounce {
-  0%, 100% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-10px);
-  }
-}
-
-/* ========== ANIMATION CLASSES ========== */
-.animate-fade-in {
-  animation: fadeIn var(--transition-medium) ease-out;
-}
-
-.animate-fade-in-up {
-  animation: fadeInUp var(--transition-medium) ease-out;
-}
-
-.animate-fade-in-down {
-  animation: fadeInDown var(--transition-medium) ease-out;
-}
-
-.animate-slide-in-left {
-  animation: slideInLeft var(--transition-medium) ease-out;
-}
-
-.animate-slide-in-right {
-  animation: slideInRight var(--transition-medium) ease-out;
-}
-
-.animate-scale-in {
-  animation: scaleIn var(--transition-medium) ease-out;
-}
-
-.animate-pulse-glow {
-  animation: pulseGlow 2s ease-in-out infinite;
-}
-
-.animate-bounce {
-  animation: bounce 1s ease-in-out infinite;
-}
-
-/* ========== SCROLL REVEAL HELPER CLASSES ========== */
-.reveal-on-scroll {
-  opacity: 0;
-  transform: translateY(40px);
-  will-change: opacity, transform;
-}
-
-.reveal-active {
-  opacity: 1;
-  transform: translateY(0);
-  transition: opacity 0.8s cubic-bezier(0.16, 1, 0.3, 1),
-    transform 0.8s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-/* ========== LOADING SKELETON ========== */
-.skeleton-loader {
-  background: linear-gradient(
-    90deg,
-    var(--color-dark-surface) 25%,
-    var(--color-dark-border) 50%,
-    var(--color-dark-surface) 75%
-  );
-  background-size: 200% 100%;
-  animation: loadingSkeleton 1.5s infinite;
-  border-radius: var(--border-radius-sm);
-}
-
-@keyframes loadingSkeleton {
-  0% {
-    background-position: 200% 0;
-  }
-  100% {
-    background-position: -200% 0;
-  }
-}
-
-/* ========== IMAGE HOVER ZOOM SMOOTHNESS ========== */
-.zoom-on-hover {
-  overflow: hidden;
-}
-
-.zoom-on-hover img {
-  transition: transform var(--transition-slow);
-}
-
-.zoom-on-hover:hover img {
-  transform: scale(1.06);
-}
-
-/* ========== TRANSITION UTILITIES ========== */
-.transition-fast {
-  transition: all var(--transition-fast);
-}
-
-.transition-medium {
-  transition: all var(--transition-medium);
-}
-
-.transition-slow {
-  transition: all var(--transition-slow);
-}
-
-/* ========== SCROLL HINT ANIMATION ========== */
-.scroll-hint {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.5rem;
-  color: var(--color-text-dark-muted);
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  cursor: pointer;
-  transition: color var(--transition-fast);
-}
-
-.scroll-hint:hover {
-  color: var(--color-primary-text);
-}
-
-.scroll-mouse {
-  width: 22px;
-  height: 36px;
-  border: 2px solid rgba(255, 255, 255, 0.3);
-  border-radius: 12px;
-  position: relative;
-  display: flex;
-  justify-content: center;
-}
-
-.scroll-mouse-wheel {
-  width: 4px;
-  height: 8px;
-  background-color: var(--color-primary);
-  border-radius: 2px;
-  position: absolute;
-  top: 6px;
-  animation: scrollWheel 2s infinite ease-in-out;
-}
-
-@keyframes scrollWheel {
-  0% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-  100% {
-    opacity: 0;
-    transform: translateY(14px);
   }
 }
 
@@ -277,148 +71,98 @@
   gap: 14px;
 }
 
-.oil-loader.inline .pumpjack {
-  transform: scale(0.78);
-}
-
 .oil-loader.inline .oil-loader-label {
   width: 100%;
   text-align: center;
   color: var(--color-text-muted);
 }
 
-/* --- Balancín (pumpjack) --- */
+/* --- Balancín (pumpjack) en SVG ---
+   Un solo ciclo de 2.4 s para todas las piezas. Geometría (unidades del
+   viewBox): pivote en (110, 50); la cabeza está a 81 de él y la cola a 54,
+   así que con ±11° la varilla recorre ±15.5 y la biela ±10.3. Solo se
+   animan transform y opacity, que el navegador resuelve sin recalcular el
+   diseño de la página. */
 .pumpjack {
-  position: relative;
+  display: block;
   width: 220px;
   height: 130px;
+  overflow: visible;
 }
 
-.pumpjack-ground {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  width: 100%;
-  height: 4px;
-  background: var(--color-text-dark-muted);
-  opacity: 0.35;
-  border-radius: 2px;
+.oil-loader.inline .pumpjack {
+  width: 172px;
+  height: 102px;
+  transform: none;
 }
 
-/* Poste central (Samson post) */
-.pumpjack-post {
-  position: absolute;
-  bottom: 4px;
-  left: 96px;
-  width: 0;
-  height: 0;
-  border-left: 16px solid transparent;
-  border-right: 16px solid transparent;
-  border-bottom: 62px solid var(--color-text-dark-muted);
+.pj-suelo, .pj-base, .pj-pozo, .pj-varilla, .pj-biela, .pj-brazo { fill: var(--color-text-dark-muted); }
+.pj-suelo { opacity: 0.4; }
+.pj-base { opacity: 0.55; }
+.pj-poste { fill: none; stroke: var(--color-text-dark-muted); stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; }
+.pj-viga { fill: var(--color-primary); }
+.pj-pivote, .pj-eje { fill: var(--color-primary-dark); }
+.pj-contrapeso { fill: var(--color-primary-dark); opacity: 0.9; }
+.pj-gota { fill: #16181d; stroke: var(--color-primary); stroke-width: 0.8; }
+.pj-charco { fill: #16181d; opacity: 0.5; }
+
+.pj-viga { transform-origin: 110px 50px; animation: pjViga 2.4s ease-in-out infinite; }
+.pj-manivela { transform-origin: 178px 100px; animation: pjManivela 2.4s linear infinite; }
+.pj-varilla { animation: pjVarilla 2.4s ease-in-out infinite; }
+.pj-biela { animation: pjBiela 2.4s ease-in-out infinite; }
+.pj-gota { transform-box: fill-box; transform-origin: 50% 0; animation: pjGota 2.4s ease-in infinite; }
+.pj-charco { transform-box: fill-box; transform-origin: 50% 50%; animation: pjCharco 2.4s ease-out infinite; }
+
+/* La cabeza sube (rotación positiva) cuando la cola baja. */
+@keyframes pjViga {
+  0%, 100% { transform: rotate(-11deg); }
+  50% { transform: rotate(11deg); }
 }
 
-/* Viga oscilante (walking beam) */
-.pumpjack-beam {
-  position: absolute;
-  bottom: 62px;
-  left: 24px;
-  width: 150px;
-  height: 8px;
-  background: var(--color-primary);
-  border-radius: 4px;
-  transform-origin: 72px 4px;
-  animation: beamRock 2.4s ease-in-out infinite;
+@keyframes pjVarilla {
+  0%, 100% { transform: translateY(15.5px); }
+  50% { transform: translateY(-15.5px); }
 }
 
-/* Cabeza de caballo (horse head) */
-.pumpjack-head {
-  position: absolute;
-  left: -6px;
-  top: -10px;
-  width: 22px;
-  height: 26px;
-  background: var(--color-primary);
-  border-radius: 10px 4px 4px 10px;
+@keyframes pjBiela {
+  0%, 100% { transform: translateY(-10.3px); }
+  50% { transform: translateY(10.3px); }
 }
 
-/* Contrapeso / manivela (crank) */
-.pumpjack-crank {
-  position: absolute;
-  bottom: 16px;
-  right: 16px;
-  width: 34px;
-  height: 34px;
-  border: 4px solid var(--color-primary-dark);
-  border-radius: 50%;
-  animation: crankSpin 2.4s linear infinite;
-}
-
-.pumpjack-crank::after {
-  content: '';
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 4px;
-  height: 17px;
-  background: var(--color-text-dark-muted);
-  transform-origin: top center;
-  transform: translate(-50%, 0);
-  border-radius: 2px;
-}
-
-/* Varilla que baja al pozo (sucker rod) */
-.pumpjack-rod {
-  position: absolute;
-  bottom: 4px;
-  left: 26px;
-  width: 4px;
-  height: 40px;
-  background: var(--color-text-dark-muted);
-  border-radius: 2px;
-  animation: rodPump 2.4s ease-in-out infinite;
-}
-
-/* Gota de petróleo */
-.oil-drop {
-  position: absolute;
-  bottom: 6px;
-  left: 21px;
-  width: 10px;
-  height: 10px;
-  background: var(--color-black);
-  border: 1px solid var(--color-primary);
-  border-radius: 50% 50% 50% 0;
-  transform: rotate(-45deg);
-  opacity: 0;
-  animation: dropFall 2.4s ease-in infinite;
-}
-
-@keyframes beamRock {
-  0%, 100% { transform: rotate(-14deg); }
-  50% { transform: rotate(14deg); }
-}
-
-@keyframes crankSpin {
+/* El pasador de la manivela arriba al inicio y abajo a mitad de ciclo. */
+@keyframes pjManivela {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
 }
 
-@keyframes rodPump {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(14px); }
+/* La gota se forma en la salida de la tubería, cae y se pierde en el charco. */
+@keyframes pjGota {
+  0% { opacity: 0; transform: translateY(0) scale(0.3); }
+  30% { opacity: 1; transform: translateY(0) scale(1); }
+  45% { opacity: 1; transform: translateY(0) scale(1, 1.15); }
+  62% { opacity: 1; transform: translateY(8px) scale(0.9, 1.1); }
+  66%, 100% { opacity: 0; transform: translateY(9px) scale(0.6); }
 }
 
-@keyframes dropFall {
-  0% { opacity: 0; transform: rotate(-45deg) translate(0, 0); }
-  30% { opacity: 1; }
-  100% { opacity: 0; transform: rotate(-45deg) translate(-26px, 26px); }
+@keyframes pjCharco {
+  0%, 60% { opacity: 0.45; transform: scaleX(0.75); }
+  70% { opacity: 0.8; transform: scaleX(1.1); }
+  100% { opacity: 0.45; transform: scaleX(0.75); }
+}
+
+/* Puntos suspensivos que aparecen uno tras otro. */
+.oil-loader-puntos i { font-style: normal; animation: pjPunto 1.2s ease-in-out infinite; }
+.oil-loader-puntos i:nth-child(2) { animation-delay: 0.2s; }
+.oil-loader-puntos i:nth-child(3) { animation-delay: 0.4s; }
+
+@keyframes pjPunto {
+  0%, 100% { opacity: 0.2; }
+  40% { opacity: 1; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pumpjack-beam,
-  .pumpjack-crank,
-  .pumpjack-rod,
-  .oil-drop {
+  .pj-viga, .pj-manivela, .pj-varilla, .pj-biela, .pj-gota, .pj-charco, .oil-loader-puntos i {
     animation: none;
   }
+  .pj-gota { opacity: 0; }
 }

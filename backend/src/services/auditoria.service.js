@@ -16,11 +16,15 @@
 
 const { ObjectId } = require('mongodb');
 const log = require('../utils/logger');
+const { escaparRegex } = require('../utils/texto');
 const { getDB } = require('../db/mongodb');
 
 const COLECCION = 'auditoria_eventos';
 const MAX_FUENTES = 15;
 const LIMITE_EXPORTACION = 20000;
+// Fuentes y descargas del panel de Auditoría: el panel se desplaza por
+// dentro, así que se mandan más que el top 10 de los reportes.
+const LIMITE_RANKING = 50;
 const ZONA_HORARIA = 'America/Lima';
 
 // Campos personales que guardaba la primera versión del registro. Se borran
@@ -331,10 +335,6 @@ function soloFecha(valor) {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(valor || '')) ? String(valor) : null;
 }
 
-function escaparRegex(texto) {
-  return texto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 // `desde` y `hasta` llegan como YYYY-MM-DD; `hasta` incluye todo ese día.
 function construirFiltro({ tipo, desde, hasta, q, valoracion } = {}) {
   const filtro = {};
@@ -446,17 +446,20 @@ async function resumen(parametros = {}) {
           { $unwind: '$fuentes' },
           { $group: { _id: '$fuentes', total: { $sum: 1 } } },
           { $sort: { total: -1 } },
-          { $limit: 10 },
+          { $limit: LIMITE_RANKING },
         ],
         descargas: [
           { $match: { tipo: 'descarga' } },
           { $group: { _id: { $ifNull: ['$archivo', '$recursoId'] }, recurso: { $last: '$recurso' }, total: { $sum: 1 } } },
           { $sort: { total: -1 } },
-          { $limit: 10 },
+          { $limit: LIMITE_RANKING },
         ],
+        // Duraciones de las consultas respondidas (con o sin fuentes): se
+        // calculan promedio, mediana, mínimo y máximo. Los saludos, fuera de
+        // alcance y errores no cuentan porque no generan una respuesta real.
         tiempo: [
-          { $match: { tipo: 'consulta', resultado: { $in: ['con_fuentes', 'sin_fuentes'] } } },
-          { $group: { _id: null, promedioMs: { $avg: '$duracionMs' } } },
+          { $match: { tipo: 'consulta', resultado: { $in: ['con_fuentes', 'sin_fuentes'] }, duracionMs: { $type: 'number' } } },
+          { $group: { _id: null, duraciones: { $push: '$duracionMs' } } },
         ],
         valoraciones: [
           { $match: { tipo: 'consulta', 'valoracion.valor': { $in: ['like', 'dislike'] } } },
@@ -497,6 +500,19 @@ async function resumen(parametros = {}) {
     puntos.set(fila._id.periodo, actual);
   }
 
+  const duraciones = [...(resultado.tiempo[0]?.duraciones || [])].sort((a, b) => a - b);
+  const mitad = Math.floor(duraciones.length / 2);
+  const tiempo = duraciones.length
+    ? {
+      consultas: duraciones.length,
+      sumaMs: Math.round(duraciones.reduce((suma, valor) => suma + valor, 0)),
+      promedioMs: Math.round(duraciones.reduce((suma, valor) => suma + valor, 0) / duraciones.length),
+      medianaMs: Math.round(duraciones.length % 2 ? duraciones[mitad] : (duraciones[mitad - 1] + duraciones[mitad]) / 2),
+      minimoMs: Math.round(duraciones[0]),
+      maximoMs: Math.round(duraciones[duraciones.length - 1]),
+    }
+    : { consultas: 0, sumaMs: 0, promedioMs: 0, medianaMs: 0, minimoMs: 0, maximoMs: 0 };
+
   const votos = { like: 0, dislike: 0 };
   for (const fila of resultado.valoraciones) votos[fila._id] = fila.total;
 
@@ -511,7 +527,8 @@ async function resumen(parametros = {}) {
     serie: completarSerie(puntos, agrupar, soloFecha(parametros.desde), soloFecha(parametros.hasta)),
     totalConsultas: totales.consulta,
     totalDescargas: totales.descarga,
-    tiempoPromedioMs: Math.round(resultado.tiempo[0]?.promedioMs || 0),
+    tiempoPromedioMs: tiempo.promedioMs,
+    tiempo,
     porMes: [...meses.values()],
     porResultado: resultado.porResultado.map((fila) => ({ resultado: fila._id, total: fila.total })),
     fuentes: resultado.fuentes.map((fila) => ({ fuente: fila._id, total: fila.total })),

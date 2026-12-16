@@ -5,16 +5,15 @@
 // Este servicio es la única fuente de verdad para responder:
 //
 //   - qué categorías (fuentes RAG) existen;
-//   - en qué colección de vectores vive cada una;
-//   - en qué colección de papelera se aísla cada una;
 //   - qué categorías puede consultar cada rol.
 //
 // Todo se guarda en MongoDB, por lo que el Administrador puede crear
 // categorías nuevas o cambiar permisos sin tocar el código fuente.
 //
-// El RAG NUNCA lee las colecciones "_papelera": el sistema las excluye
-// por construcción porque la búsqueda solo recorre `coleccion` de las
-// categorías registradas.
+// Los vectores de todas las categorías viven en `rag_documents`, etiquetados
+// con su `categoriaId`; lo borrado pasa a `rag_documents_trash`, que el RAG
+// nunca consulta (ver rag.service.js). El campo `coleccion` de una categoría
+// es solo su identificador técnico.
 // ============================================================
 
 const { getDB } = require('../db/mongodb');
@@ -59,7 +58,6 @@ const cachePermisos = new Map();
 function invalidarCacheCategorias() {
   cacheCategorias.clear();
   cachePermisos.clear();
-  invalidarCacheIndices();
 }
 
 function invalidarCachePermisos(rol = null) {
@@ -110,23 +108,6 @@ function coleccionPapeleraDe(categoria) {
 // Una colección "_papelera" jamás debe usarse como fuente de búsqueda.
 function esColeccionPapelera(nombre) {
   return String(nombre || '').endsWith(SUFIJO_PAPELERA);
-}
-
-async function eliminarPapeleraVacia(nombre) {
-  if (!esColeccionPapelera(nombre)) return false;
-
-  const mongoDb = getDB();
-  const existe = await mongoDb.listCollections({ name: nombre }, { nameOnly: true }).hasNext();
-  if (!existe || await mongoDb.collection(nombre).countDocuments({}) > 0) return false;
-
-  try {
-    await mongoDb.collection(nombre).drop();
-    console.log(`[PAPELERA] Se eliminó la colección vacía "${nombre}".`);
-    return true;
-  } catch (error) {
-    if (error?.code === 26 || error?.codeName === 'NamespaceNotFound') return false;
-    throw error;
-  }
 }
 
 // ============================================================
@@ -366,56 +347,6 @@ function validarNombreColeccion(nombre, etiqueta) {
   return limpio;
 }
 
-// Mueve todos los documentos de una colección a otra conservando el _id, de
-// modo que el mismo archivo no se duplique al volver de la papelera.
-//
-// Se usa al desactivar una categoría (sus documentos pasan a su papelera) y al
-// reactivarla (vuelven a la colección activa). Las colecciones "_papelera"
-// nunca se leen como fuente de búsqueda, así que mientras un documento está
-// allí el asistente no lo encuentra.
-async function moverDocumentosAColeccion(origen, destino) {
-  const vacio = { movidos: 0, origen: origen || '', destino: destino || '' };
-  if (!origen || !destino || origen === destino) return vacio;
-
-  const mongoDb = getDB();
-  const existentes = new Set(
-    (await mongoDb.listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name)
-  );
-
-  if (!existentes.has(origen)) return vacio;
-
-  const documentos = await mongoDb.collection(origen).countDocuments({});
-  if (!documentos) {
-    if (esColeccionPapelera(origen)) await eliminarPapeleraVacia(origen);
-    return { ...vacio, origen: 0 };
-  }
-
-  if (!existentes.has(destino)) {
-    try {
-      await mongoDb.createCollection(destino);
-    } catch (errorCrear) {
-      // Si aparece justo en este momento, la colección ya existe y sirve igual.
-      if (errorCrear?.codeName !== 'NamespaceExists') throw errorCrear;
-    }
-  }
-
-  // `replaceOne` con upsert evita el error de clave duplicada cuando el mismo
-  // _id ya quedó en la papelera de una desactivación anterior.
-  const cursor = mongoDb.collection(origen).find({});
-  let movidos = 0;
-  for await (const documento of cursor) {
-    await mongoDb.collection(destino).replaceOne({ _id: documento._id }, documento, { upsert: true });
-    movidos += 1;
-  }
-
-  if (movidos) {
-    await mongoDb.collection(origen).deleteMany({});
-    if (esColeccionPapelera(origen)) await eliminarPapeleraVacia(origen);
-  }
-
-  return { movidos, origen: documentos, destino };
-}
-
 // Documentos de una categoría, incluyendo lo que ya está en su papelera. El
 // total es lo que el Administrador borraría de verdad.
 async function contarDocumentosCategoria(categoria) {
@@ -521,81 +452,6 @@ async function moverArchivosDeCategoria(categoria, vanAPapelera, usuario = null)
   return cambios.length;
 }
 
-// Elimina por completo una colección de MongoDB. No falla si no existe.
-async function eliminarColeccion(nombre) {
-  if (!nombre) return false;
-  try {
-    await getDB().collection(nombre).drop();
-    return true;
-  } catch (error) {
-    // 26 = NamespaceNotFound: ya estaba eliminada.
-    if (error?.code === 26) return false;
-    throw error;
-  }
-}
-
-// Renombra en Atlas la colección física y su papelera.
-//
-// Renombrar una colección en MongoDB conserva los documentos, pero Atlas
-// descarta el índice vectorial de la colección renombrada. Por eso el
-// resultado avisa de que hay que volver a crear el índice con el nombre
-// que ahora guarda la categoría.
-async function renombrarColeccionEnAtlas(origen, destino) {
-  if (origen === destino) return { renombrada: false, documentos: 0, advertencias: [] };
-
-  const mongoDb = getDB();
-  const advertencias = [];
-
-  const existentes = new Set(
-    (await mongoDb.listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name)
-  );
-
-  if (existentes.has(destino)) {
-    const error = new Error(
-      `Ya existe una colección llamada "${destino}". Elige otro nombre para la colección de vectores.`
-    );
-    error.status = 409;
-    throw error;
-  }
-
-  if (!existentes.has(origen)) {
-    // Todavía no se subió nada a esta categoría: no hay nada que renombrar.
-    return { renombrada: false, documentos: 0, advertencias };
-  }
-
-  const documentos = await mongoDb.collection(origen).countDocuments({});
-
-  // El driver 7 ya no expone collection.renameCollection(), así que se usa
-  // el comando de administración, que es el mismo por debajo.
-  try {
-    await mongoDb.admin().command({
-      renameCollection: `${mongoDb.databaseName}.${origen}`,
-      to: `${mongoDb.databaseName}.${destino}`,
-      dropTarget: false,
-    });
-  } catch (fallo) {
-    // 48 = NamespaceExists: el destino ya está ocupado.
-    if (fallo.code === 48) {
-      const error = new Error(
-        `Ya existe una colección llamada "${destino}". Elige otro nombre para la colección de vectores.`
-      );
-      error.status = 409;
-      throw error;
-    }
-    const error = new Error(
-      `No se pudo renombrar "${origen}" a "${destino}" en MongoDB: ${fallo.message}`
-    );
-    error.status = 500;
-    throw error;
-  }
-
-  advertencias.push(
-    `Se renombró la colección "${origen}" a "${destino}" y se conservaron sus ${documentos} documentos. La categoría sigue funcionando con normalidad.`
-  );
-
-  return { renombrada: true, documentos, advertencias };
-}
-
 // ============================================================
 // EDICIÓN DE CATEGORÍAS
 // ============================================================
@@ -639,52 +495,26 @@ async function actualizarCategoria(id, cambios = {}, usuario = null) {
   const coleccionSolicitada = cambios.coleccion === undefined ? null : validarNombreColeccion(cambios.coleccion, 'Colección de vectores');
 
   if (coleccionSolicitada && coleccionSolicitada !== actual.coleccion) {
-    const papeleraDestino = `${coleccionSolicitada}${SUFIJO_PAPELERA}`;
-
-    if (!rag.backendUnificadoActivo()) {
-      const resultado = await renombrarColeccionEnAtlas(actual.coleccion, coleccionSolicitada);
-      advertencias.push(...resultado.advertencias);
-
-      // La papelera sigue a la colección para no dejar el par descuadrado.
-      const papeleraActual = actual.coleccionPapelera;
-
-      try {
-        await renombrarColeccionEnAtlas(papeleraActual, papeleraDestino);
-      } catch (falloPapelera) {
-        advertencias.push(
-          `La papelera "${papeleraActual}" no se pudo renombrar a "${papeleraDestino}": ${falloPapelera.message}`
-        );
-      }
-    }
-
+    // Con el RAG unificado el nombre de la colección es solo una etiqueta de la
+    // categoría: los vectores viven en rag_documents y no hay nada que mover.
     actualizacion.coleccion = coleccionSolicitada;
-    actualizacion.coleccionPapelera = papeleraDestino;
+    actualizacion.coleccionPapelera = `${coleccionSolicitada}${SUFIJO_PAPELERA}`;
     actualizacion.indiceVectorial = `${PREFIJO_INDICE}_${coleccionSolicitada}`;
   }
 
   // --- Activar / desactivar -------------------------------------------
   // Desactivar no basta con ocultar la categoría. Pasa por las dos
   // papeleras del sistema:
-  //   1. los vectores de "<coleccion>" van a "<coleccion>_papelera", con lo
-  //      cual el asistente deja de encontrar ese contenido;
+  //   1. los vectores de la categoría pasan de rag_documents a
+  //      rag_documents_trash, con lo cual el asistente deja de encontrarlos;
   //   2. los archivos de Archivos se marcan como eliminados y aparecen en la
   //      papelera visible, que antes quedaba vacía.
   // Al reactivar ocurre exactamente lo contrario y solo se recuperan los
   // archivos que había puesto la categoría, nunca los borrados a mano.
   if (activaSolicitada !== null && activaSolicitada !== actual.activa) {
-    const coleccionActual = actualizacion.coleccion || actual.coleccion;
-    const papeleraActual = actualizacion.coleccionPapelera || actual.coleccionPapelera;
-
-    let movimiento;
-    if (rag.backendUnificadoActivo()) {
-      movimiento = activaSolicitada
-        ? { movidos: (await rag.restaurarCategoriaDesdePapelera(actual.id)).restaurados }
-        : await rag.moverCategoriaAPapelera(actual.id);
-    } else {
-      movimiento = activaSolicitada
-        ? await moverDocumentosAColeccion(papeleraActual, coleccionActual)
-        : await moverDocumentosAColeccion(coleccionActual, papeleraActual);
-    }
+    const movimiento = activaSolicitada
+      ? { movidos: (await rag.restaurarCategoriaDesdePapelera(actual.id)).restaurados }
+      : await rag.moverCategoriaAPapelera(actual.id);
 
     const archivos = await moverArchivosDeCategoria(
       { ...actual, ...actualizacion },
@@ -729,8 +559,8 @@ async function actualizarCategoria(id, cambios = {}, usuario = null) {
 // EliminarCategoria elimina la categoría y, según `eliminarDocumentos`, todo
 // lo que contiene.
 //
-// - Con eliminarDocumentos = true se borran la colección activa y su papelera:
-//   los documentos y el índice vectorial desaparecen y no hay vuelta atrás.
+// - Con eliminarDocumentos = true se borran sus vectores de rag_documents y de
+//   la papelera: no hay vuelta atrás.
 //   También se borran los archivos de Firestore de la categoría, para no dejar
 //   documentos huérfanos apuntando a una categoría que ya no existe.
 // - Con eliminarDocumentos = false solo se retira la categoría y sus documentos
@@ -759,12 +589,7 @@ async function eliminarCategoria(id, { eliminarDocumentos = true } = {}) {
   const enPapelera = [];
 
   if (eliminarDocumentos) {
-    if (rag.backendUnificadoActivo()) {
-      await rag.eliminarPorCategoria(categoria.id);
-    } else {
-      await eliminarColeccion(categoria.coleccion);
-      await eliminarColeccion(categoria.coleccionPapelera);
-    }
+    await rag.eliminarPorCategoria(categoria.id);
 
     const snapshot = await firestore
       .collection(COLECCION_ARCHIVOS)
@@ -778,11 +603,8 @@ async function eliminarCategoria(id, { eliminarDocumentos = true } = {}) {
       }
       await lote.commit();
     }
-  } else if (rag.backendUnificadoActivo()) {
-    const movimiento = await rag.moverCategoriaAPapelera(categoria.id);
-    enPapelera.push(movimiento.movidos);
   } else {
-    const movimiento = await moverDocumentosAColeccion(categoria.coleccion, categoria.coleccionPapelera);
+    const movimiento = await rag.moverCategoriaAPapelera(categoria.id);
     enPapelera.push(movimiento.movidos);
   }
 
@@ -1037,11 +859,6 @@ async function puedeAccederModulo(rol, modulo) {
 // MATRIZ COMPLETA (PARA EL PANEL DEL ADMINISTRADOR)
 // ============================================================
 
-async function listarRolesExistentes() {
-  const { roles } = await obtenerRolesConConteo();
-  return roles.map((item) => item.rol);
-}
-
 async function obtenerRolesConConteo() {
   const snapshot = await firestore.collection('users').get();
   const conteoPorClave = new Map();
@@ -1078,14 +895,11 @@ async function nombreVisibleRol(rol) {
 }
 
 async function obtenerMatrizPermisos() {
-  const [categoriasBase, infoRoles, indices] = await Promise.all([
+  const [categoriasBase, infoRoles, indiceUnificado] = await Promise.all([
     listarCategorias({ incluirInactivas: true }),
     obtenerRolesConConteo(),
-    descubrirIndicesVectoriales(),
+    rag.indiceDisponible(),
   ]);
-  const indiceUnificado = rag.backendUnificadoActivo()
-    ? await rag.indiceDisponible()
-    : null;
 
   // El panel muestra qué categorías están realmente consultables: una
   // categoría sin índice en Atlas guarda documentos, pero el chat la omite.
@@ -1101,9 +915,7 @@ async function obtenerMatrizPermisos() {
       .filter((categoria) => categoria.sistema !== true)
       .map(async (categoria) => ({
         ...categoria,
-        tieneIndice: rag.backendUnificadoActivo()
-          ? indiceUnificado
-          : indices.has(categoria.coleccion),
+        tieneIndice: indiceUnificado,
         documentos: await contarDocumentosCategoria(categoria),
       }))
   );
@@ -1126,121 +938,15 @@ async function obtenerMatrizPermisos() {
 }
 
 // ============================================================
-// DESCUBRIMIENTO DE COLECCIONES E ÍNDICES
+// ÍNDICE VECTORIAL
 // ============================================================
 //
-// Las colecciones de vectores y sus índices de Atlas se descubren leyendo
-// la propia base de datos. El código nunca nombra una colección: solo la
-// convención para crear las nuevas.
-//
-// Esto permite que una fuente creada antes de este módulo (la que usa el
-// sistema desde su inicio) se asocie automáticamente a su categoría sin
-// renombrar nada ni mover un solo vector.
-
-// Devuelve, para cada colección que ya tiene índice vectorial en Atlas, el
-// nombre real de ese índice.
-// La lista de índices cambia muy rara vez (solo cuando el Administrador crea
-// o borra una categoría). Consultarla en cada pregunta costaba segundos en M0,
-// porque listSearchIndexes() se llamaba colección por colección. Se cachea con
-// un TTL corto para que una categoría recién creada se detecte enseguida.
-let cacheIndices = { datos: null, expira: 0 };
-const TTL_CACHE_INDICES_MS = 60000;
-
-function invalidarCacheIndices() {
-  cacheIndices = { datos: null, expira: 0 };
-}
-
+// Todo el conocimiento vive en `rag_documents`, así que solo existe un índice
+// vectorial. Se mantiene la forma de Map (colección -> índice) porque el panel
+// y el arranque la usan para informar del estado.
 async function descubrirIndicesVectoriales({ usarCache = true } = {}) {
-  // En modo unificado solo existe un índice: el de `rag_documents`. Recorrer
-  // todas las colecciones de la base sería trabajo inútil en cada arranque y
-  // en cada consulta del panel.
-  if (rag.backendUnificadoActivo()) {
-    const disponible = await rag.indiceDisponible({ usarCache });
-    return new Map(disponible ? [[rag.COLECCION, rag.INDICE]] : []);
-  }
-
-  const ahora = Date.now();
-  if (usarCache && cacheIndices.datos && ahora < cacheIndices.expira) {
-    return new Map(cacheIndices.datos);
-  }
-
-  const mongoDb = getDB();
-  const colecciones = await mongoDb.listCollections({}, { nameOnly: true }).toArray();
-  const discovered = new Map();
-  const errores = [];
-  const tiposVistos = new Set();
-
-  await Promise.all(colecciones.map(async ({ name }) => {
-    try {
-      const indices = await mongoDb.collection(name).listSearchIndexes().toArray();
-      for (const indice of indices) {
-        if (indice.type) tiposVistos.add(indice.type);
-      }
-      const vectorial = indices.find((indice) => indice.type === 'vectorSearch');
-      if (vectorial?.name) discovered.set(name, vectorial.name);
-    } catch (error) {
-      // Sin permiso de Atlas Search, sin índice o versión incompatible:
-      // se registra el motivo real para no confundirlo con "no hay índice".
-      errores.push({ name, error: error.message });
-    }
-  }));
-
-  console.log(
-    `[RAG] Índices de Atlas Search: ${discovered.size} vectoriales sobre ${colecciones.length} colecciones ` +
-    `(tipos vistos: ${[...tiposVistos].join(', ') || 'ninguno'})`
-  );
-  if (errores.length) {
-    console.warn(
-      `[RAG] listSearchIndexes falló en ${errores.length}/${colecciones.length} colecciones (p. ej. "${errores[0].name}": ${errores[0].error}). ` +
-      `Si aparece "no search index" o un error de permisos, la búsqueda vectorial de Atlas NO está activa en este cluster.`
-    );
-  }
-
-  cacheIndices = { datos: discovered, expira: ahora + TTL_CACHE_INDICES_MS };
-  return new Map(discovered);
-}
-
-// Colecciones de vectores que existen hoy, con su índice y su papelera
-// asociada. Sirve para mostrar el estado real en el panel del Administrador
-// y para saber qué fuentes hay ya publicadas.
-async function listarColeccionesVectoriales() {
-  if (rag.backendUnificadoActivo()) {
-    const [disponible, stats, total] = await Promise.all([
-      rag.indiceDisponible(),
-      rag.estadisticas(),
-      getDB().collection(rag.COLECCION).countDocuments({}),
-    ]);
-
-    return [{
-      coleccion: rag.COLECCION,
-      indiceVectorial: disponible ? rag.INDICE : null,
-      coleccionPapelera: null,
-      esPapelera: false,
-      declaradaPorCategoria: true,
-      unificada: true,
-      documentos: total,
-      activos: stats.total,
-      enPapelera: stats.enPapelera,
-      porCategoria: stats.porCategoria,
-    }];
-  }
-
-  const indices = await descubrirIndicesVectoriales();
-  const declarada = new Set(
-    (await listarCategorias({ incluirInactivas: true })).map((categoria) => categoria.coleccion)
-  );
-
-  return [...indices.entries()]
-    .map(([coleccion, indice]) => ({
-      coleccion,
-      indiceVectorial: indice,
-      coleccionPapelera: coleccion.endsWith(SUFIJO_PAPELERA)
-        ? coleccion
-        : `${coleccion}${SUFIJO_PAPELERA}`,
-      esPapelera: coleccion.endsWith(SUFIJO_PAPELERA),
-      declaradaPorCategoria: declarada.has(coleccion),
-    }))
-    .sort((a, b) => a.coleccion.localeCompare(b.coleccion));
+  const disponible = await rag.indiceDisponible({ usarCache });
+  return new Map(disponible ? [[rag.COLECCION, rag.INDICE]] : []);
 }
 
 // ============================================================
@@ -1296,24 +1002,16 @@ console.log(`[RAG] Colecciones con índice vectorial en Atlas: ${indices.size}`)
 module.exports = {
   CATEGORIA_POR_DEFECTO,
   COLECCION_CATEGORIAS,
-  COLECCION_PERMISOS,
-  SUFIJO_PAPELERA,
   actualizarCategoria,
   crearCategoria,
-  descubrirIndicesVectoriales,
   eliminarCategoria,
-  eliminarPapeleraVacia,
   eliminarPermisosRol,
   esAdministrador,
-  esColeccionPapelera,
   listarCategorias,
-  listarColeccionesVectoriales,
-  listarRolesExistentes,
   normalizarClave,
   nombreVisibleRol,
   obtenerCategoria,
   obtenerFuentesPermitidas,
-  otorgarCategoriaARol,
   obtenerOCrearCategoriaRecursos,
   obtenerMatrizPermisos,
   obtenerPermisosRol,
@@ -1321,5 +1019,4 @@ module.exports = {
   resolverCategoriaParaIngesta,
   guardarPermisosRol,
   inicializarRag,
-  validarNombreColeccion,
 };

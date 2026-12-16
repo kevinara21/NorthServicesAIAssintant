@@ -492,5 +492,4 @@ async function enviarCorreoCorporativo({ para, asunto, texto, html }) {
 module.exports = {
   enviarOtpCorporativo,
   enviarCorreoCorporativo,
-  plantillaOtpHtml,
 };

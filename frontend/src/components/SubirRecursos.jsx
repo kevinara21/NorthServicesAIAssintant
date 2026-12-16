@@ -1,13 +1,34 @@
-import React, { useState } from 'react';
-import { FiCheckCircle, FiEdit3, FiFileText, FiPackage, FiPlus, FiTrash2, FiUploadCloud } from 'react-icons/fi';
-import { API_URL } from '../services/api';
+import React, { useEffect, useState } from 'react';
+import { FiBookOpen, FiBox, FiCheckCircle, FiClock, FiCpu, FiEdit3, FiFileText, FiLayers, FiPackage, FiPlus, FiTrash2, FiUploadCloud } from 'react-icons/fi';
+import { API_URL, apiJson } from '../services/api';
+import { formatearFecha } from '../utils/formato';
 import { useNotification } from '../context/NotificationContext';
 
-export default function SubirRecursos({ token, alCompletar }) {
+export default function SubirRecursos({ token }) {
   const { notificarError, notificarExito, notificarProceso, actualizarNotificacion, eliminarNotificacion } = useNotification();
   const [nombre, setNombre] = useState('');
   const [version, setVersion] = useState('');
   const [descripcion, setDescripcion] = useState('');
+  // Últimos recursos publicados, para el panel lateral.
+  const [recientes, setRecientes] = useState(null);
+
+  const cargarRecientes = async () => {
+    try {
+      const data = await apiJson('/api/recursos', { token, mensajeError: 'No se pudieron cargar los recursos.' });
+      const marca = (r) => {
+        const v = r.fechaPublicacion || r.fechaCreacion;
+        if (!v) return 0;
+        if (v._seconds) return v._seconds * 1000;
+        const t = new Date(v).getTime();
+        return Number.isNaN(t) ? 0 : t;
+      };
+      setRecientes([...(data.recursos || [])].sort((a, b) => marca(b) - marca(a)).slice(0, 5));
+    } catch {
+      setRecientes([]);
+    }
+  };
+
+  useEffect(() => { cargarRecientes(); }, []);
 
   const [archivoZip, setArchivoZip] = useState(null);
   const [archivoPdf, setArchivoPdf] = useState(null);
@@ -167,10 +188,7 @@ export default function SubirRecursos({ token, alCompletar }) {
 
           if (inputZip) inputZip.value = '';
           if (inputPdf) inputPdf.value = '';
-
-          if (alCompletar) {
-            alCompletar();
-          }
+          cargarRecientes();
         } else {
           const mensajeError = data?.error || `Error al procesar el recurso. Código HTTP: ${xhr.status}`;
           setMensaje({
@@ -243,372 +261,348 @@ export default function SubirRecursos({ token, alCompletar }) {
     xhr.send(formData);
   };
 
+  const archivosListos = [archivoPdf && 'manual PDF', archivoZip && 'instalador'].filter(Boolean);
+
   return (
-    <div
-      className="resource-upload-panel"
-      style={{
-        background: 'var(--color-surface)',
-        padding: 20,
-        borderRadius: 8,
-        border: '1px solid var(--color-border)',
-        marginBottom: 20,
-      }}
-    >
-      <h3
-        className="resource-upload-form"
-        style={{
-          margin: '0 0 6px 0',
-          color: 'var(--color-heading)',
-          fontWeight: 700,
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-        }}
-      >
-        <FiUploadCloud aria-hidden="true" style={{ color: 'var(--color-heading)', fontSize: 20 }} />
-        Publicación de Recursos
-      </h3>
+    <section className="publicar">
+      <span className="dashboard-eyebrow">Biblioteca compartida</span>
+      <h1>Publicar recursos</h1>
+      <p className="publicar__intro">Publica un manual técnico para que el asistente IA lo consulte y, si corresponde, su instalador para descarga.</p>
 
-      <p
-        style={{
-          margin: '0 0 15px',
-          color: 'var(--color-text-muted)',
-          fontSize: 13,
-        }}
-      >
-        Publica un manual PDF para el asistente IA. El instalador de software es opcional.
-      </p>
+      <div className="publicar__layout">
+        <form className="publicar__tarjeta" onSubmit={handleSubmit}>
+          {/* Solo se muestran aquí los errores. Los aciertos salen como
+              notificación emergente, que se cierra sola. */}
+          {mensaje && <div className="publicar__error" role="alert">{mensaje.texto}</div>}
 
-      {/* Solo se muestran aquí los errores. Los aciertos salen como
-          notificación emergente, que se cierra sola. */}
-      {mensaje && (
-        <div
-          className="resource-main-fields"
-          style={{
-            padding: 10,
-            borderRadius: 5,
-            marginBottom: 15,
-            fontSize: 13,
-            background: 'var(--color-danger-soft)',
-            color: 'var(--color-danger-text)',
-            border: '1px solid var(--color-danger-border)',
-          }}
-        >
-          {mensaje.texto}
-        </div>
-      )}
-
-      <form
-        onSubmit={handleSubmit}
-        style={{
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 12,
-        }}
-      >
-        <div
-          className="resource-file-fields"
-          style={{
-            display: 'grid',
-            gridTemplateColumns: '2fr 1fr',
-            gap: 10,
-          }}
-        >
-          <input
-            className="resource-field"
-            type="text"
-            placeholder="Nombre del Recurso (ej. Drilling Merger)"
-            value={nombre}
-            onChange={(e) => setNombre(e.target.value)}
-            required
-            disabled={cargando}
-            style={{
-              padding: 9,
-              border: '1px solid var(--color-border)',
-              borderRadius: 4,
-              outline: 'none',
-              background: 'var(--color-surface)',
-              color: 'var(--color-text-main)',
-            }}
-          />
-
-          <input
-            className="resource-field"
-            type="text"
-            placeholder="Versión (ej. 1.0 o 1.1.1)"
-            value={version}
-            onChange={(e) => {
-              let valor = e.target.value.replace(/[^0-9.]/g, '');
-              valor = valor.replace(/\.{2,}/g, '.');
-              setVersion(valor);
-            }}
-            onBlur={(e) => {
-              let valor = e.target.value.trim().replace(/[^0-9.]/g, '');
-              valor = valor.replace(/\.{2,}/g, '.');
-              valor = valor.replace(/^\.+|\.+$/g, '');
-              setVersion(valor);
-            }}
-            pattern="^[0-9]+(\.[0-9]+)*$"
-            title="Usa formato numérico, ej. 1.0, 1.1, 1.1.1"
-            required={!soloManual}
-            disabled={cargando || soloManual}
-            style={{
-              padding: 9,
-              border: '1px solid var(--color-border)',
-              borderRadius: 4,
-              outline: 'none',
-              background: 'var(--color-surface)',
-              color: 'var(--color-text-main)',
-            }}
-          />
-        </div>
-
-        <textarea
-          className="resource-field"
-          placeholder="Descripción técnica del recurso..."
-          value={descripcion}
-          onChange={(e) => setDescripcion(e.target.value)}
-          required={!soloManual}
-          disabled={cargando || soloManual}
-          rows={3}
-          style={{
-            padding: 9,
-            border: '1px solid var(--color-border)',
-            borderRadius: 4,
-            fontFamily: 'inherit',
-            resize: 'vertical',
-            outline: 'none',
-            background: 'var(--color-surface)',
-            color: 'var(--color-text-main)',
-          }}
-        />
-
-        <div className="custom-upload-grid">
-          {/* Tarjeta 1: Instalador de software (ZIP/RAR/EXE) */}
-          <div
-            className={`custom-upload-card ${archivoZip ? 'has-file' : ''} ${arrastrandoZip ? 'dragging' : ''}`}
-            onDragOver={(e) => { e.preventDefault(); setArrastrandoZip(true); }}
-            onDragLeave={() => setArrastrandoZip(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setArrastrandoZip(false);
-              const file = e.dataTransfer.files?.[0];
-              if (file) {
-                const validacion = validarArchivoZip(file);
-                if (validacion.valido) {
-                  setArchivoZip(file);
-                } else {
-                  notificarError(validacion.error, { titulo: 'Archivo no permitido' });
-                }
-              }
-            }}
-            onClick={() => document.getElementById('archivo-zip')?.click()}
-          >
-            <input
-              id="archivo-zip"
-              type="file"
-              accept=".zip,.rar"
-              disabled={cargando}
-              style={{ display: 'none' }}
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (!file) return;
-                const validacion = validarArchivoZip(file);
-                if (validacion.valido) {
-                  setArchivoZip(file);
-                } else {
-                  notificarError(validacion.error, { titulo: 'Archivo no permitido' });
-                  e.target.value = '';
-                }
-              }}
-            />
-
-            <div className="custom-upload-icon-circle">
-              {archivoZip ? <FiCheckCircle style={{ fontSize: 24 }} /> : <FiPackage style={{ fontSize: 22 }} />}
+          <div className="publicar__seccion">
+            <div className="publicar__seccion-cabecera">
+              <span className="publicar__paso">1</span>
+              <div>
+                <h2>Datos del recurso</h2>
+                <p>Así aparecerá en la biblioteca de Recursos.</p>
+              </div>
             </div>
 
-            <div className="custom-upload-title">Instalador de software (opcional)</div>
-            <div className="custom-upload-subtitle">Formatos admitidos: ZIP, RAR</div>
+            <div className="publicar__campos">
+              <label className="publicar__campo publicar__campo--ancho">
+                <span>Nombre del recurso</span>
+                <input
+                  className="resource-field"
+                  type="text"
+                  placeholder="Ej. Drilling Merger"
+                  value={nombre}
+                  onChange={(e) => setNombre(e.target.value)}
+                  required
+                  disabled={cargando}
+                />
+              </label>
 
-            {archivoZip ? (
-              <div className="custom-upload-file-info" onClick={(e) => e.stopPropagation()}>
-                <span className="custom-upload-file-name" title={archivoZip.name}>
-                  {archivoZip.name}
-                </span>
-                <span className="custom-upload-file-size">
-                  {formatearTamano(archivoZip.size)}
-                </span>
-                <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-                  <button
-                    type="button"
-                    className="custom-upload-badge"
-                    onClick={() => document.getElementById('archivo-zip')?.click()}
-                  >
-                    <FiEdit3 /> Cambiar
-                  </button>
-                  <button
-                    type="button"
-                    className="custom-upload-remove-btn"
-                    onClick={limpiarZip}
-                  >
-                    <FiTrash2 /> Quitar
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <span className="custom-upload-badge">
-                <FiPlus /> Seleccionar instalador
-              </span>
-            )}
+              <label className="publicar__campo">
+                <span>Versión</span>
+                <input
+                  className="resource-field"
+                  type="text"
+                  placeholder="Ej. 1.0 o 1.1.1"
+                  value={version}
+                  onChange={(e) => {
+                    let valor = e.target.value.replace(/[^0-9.]/g, '');
+                    valor = valor.replace(/\.{2,}/g, '.');
+                    setVersion(valor);
+                  }}
+                  onBlur={(e) => {
+                    let valor = e.target.value.trim().replace(/[^0-9.]/g, '');
+                    valor = valor.replace(/\.{2,}/g, '.');
+                    valor = valor.replace(/^\.+|\.+$/g, '');
+                    setVersion(valor);
+                  }}
+                  pattern="^[0-9]+(\.[0-9]+)*$"
+                  title="Usa formato numérico, ej. 1.0, 1.1, 1.1.1"
+                  required={!soloManual}
+                  disabled={cargando || soloManual}
+                />
+              </label>
+
+              <label className="publicar__campo publicar__campo--completo">
+                <span>Descripción técnica</span>
+                <textarea
+                  className="resource-field"
+                  placeholder="Para qué sirve el software y qué cubre el manual…"
+                  value={descripcion}
+                  onChange={(e) => setDescripcion(e.target.value)}
+                  required={!soloManual}
+                  disabled={cargando || soloManual}
+                  maxLength={1000}
+                  rows={3}
+                />
+                <small className="publicar__ayuda">
+                  <span>{soloManual ? 'Versión y descripción solo se piden cuando incluyes un instalador.' : 'Se muestra en la tarjeta del recurso.'}</span>
+                  <span>{descripcion.length}/1000</span>
+                </small>
+              </label>
+            </div>
           </div>
 
-          {/* Tarjeta 2: Manual Técnico (PDF) */}
-          <div
-            className={`custom-upload-card ${archivoPdf ? 'has-file' : ''} ${arrastrandoPdf ? 'dragging' : ''}`}
-            onDragOver={(e) => { e.preventDefault(); setArrastrandoPdf(true); }}
-            onDragLeave={() => setArrastrandoPdf(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setArrastrandoPdf(false);
-              const file = e.dataTransfer.files?.[0];
-              if (file) setArchivoPdf(file);
-            }}
-            onClick={() => document.getElementById('archivo-pdf')?.click()}
-          >
-            <input
-              id="archivo-pdf"
-              type="file"
-              accept=".pdf,application/pdf"
-              disabled={cargando}
-              style={{ display: 'none' }}
-              onChange={(e) => setArchivoPdf(e.target.files?.[0] || null)}
-            />
-
-            <div className="custom-upload-icon-circle">
-              {archivoPdf ? <FiCheckCircle style={{ fontSize: 24 }} /> : <FiFileText style={{ fontSize: 22 }} />}
-            </div>
-
-            <div className="custom-upload-title">Manual Técnico para IA</div>
-            <div className="custom-upload-subtitle">Documento PDF (Indexación RAG)</div>
-
-            {archivoPdf ? (
-              <div className="custom-upload-file-info" onClick={(e) => e.stopPropagation()}>
-                <span className="custom-upload-file-name" title={archivoPdf.name}>
-                  {archivoPdf.name}
-                </span>
-                <span className="custom-upload-file-size">
-                  {formatearTamano(archivoPdf.size)}
-                </span>
-                <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-                  <button
-                    type="button"
-                    className="custom-upload-badge"
-                    onClick={() => document.getElementById('archivo-pdf')?.click()}
-                  >
-                    <FiEdit3 /> Cambiar
-                  </button>
-                  <button
-                    type="button"
-                    className="custom-upload-remove-btn"
-                    onClick={limpiarPdf}
-                  >
-                    <FiTrash2 /> Quitar
-                  </button>
-                </div>
+          <div className="publicar__seccion">
+            <div className="publicar__seccion-cabecera">
+              <span className="publicar__paso">2</span>
+              <div>
+                <h2>Archivos</h2>
+                <p>Arrastra los archivos o haz clic en cada recuadro.</p>
               </div>
-            ) : (
-              <span className="custom-upload-badge">
-                <FiPlus /> Seleccionar manual PDF
-              </span>
-            )}
-          </div>
-        </div>
-
-        {cargando && (
-          <div style={{ marginTop: 5 }}>
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                fontSize: 12,
-                color: 'var(--color-text-muted)',
-                marginBottom: 5,
-              }}
-            >
-              <span>{fase}</span>
-              <span>{progreso}%</span>
             </div>
-
-            <div
-              style={{
-                width: '100%',
-                background: 'var(--color-border)',
-                height: 8,
-                borderRadius: 4,
-                overflow: 'hidden',
-              }}
-            >
+            <div className="custom-upload-grid">
+              {/* Tarjeta 1: Instalador de software (ZIP/RAR/EXE) */}
               <div
-                style={{
-                  width: `${progreso}%`,
-                  background: '#DD2226',
-                  height: '100%',
-                  transition: 'width 0.2s ease',
+                className={`custom-upload-card ${archivoZip ? 'has-file' : ''} ${arrastrandoZip ? 'dragging' : ''}`}
+                onDragOver={(e) => { e.preventDefault(); setArrastrandoZip(true); }}
+                onDragLeave={() => setArrastrandoZip(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setArrastrandoZip(false);
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) {
+                    const validacion = validarArchivoZip(file);
+                    if (validacion.valido) {
+                      setArchivoZip(file);
+                    } else {
+                      notificarError(validacion.error, { titulo: 'Archivo no permitido' });
+                    }
+                  }
                 }}
-              />
-            </div>
+                onClick={() => document.getElementById('archivo-zip')?.click()}
+              >
+                <input
+                  id="archivo-zip"
+                  type="file"
+                  accept=".zip,.rar"
+                  disabled={cargando}
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const validacion = validarArchivoZip(file);
+                    if (validacion.valido) {
+                      setArchivoZip(file);
+                    } else {
+                      notificarError(validacion.error, { titulo: 'Archivo no permitido' });
+                      e.target.value = '';
+                    }
+                  }}
+                />
 
-            {archivoPdf && progreso >= 100 && (
+                <div className="custom-upload-icon-circle">
+                  {archivoZip ? <FiCheckCircle style={{ fontSize: 24 }} /> : <FiPackage style={{ fontSize: 22 }} />}
+                </div>
+
+                <div className="custom-upload-title">Instalador de software (opcional)</div>
+                <div className="custom-upload-subtitle">Formatos admitidos: ZIP, RAR</div>
+
+                {archivoZip ? (
+                  <div className="custom-upload-file-info" onClick={(e) => e.stopPropagation()}>
+                    <span className="custom-upload-file-name" title={archivoZip.name}>
+                      {archivoZip.name}
+                    </span>
+                    <span className="custom-upload-file-size">
+                      {formatearTamano(archivoZip.size)}
+                    </span>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="custom-upload-badge"
+                        onClick={() => document.getElementById('archivo-zip')?.click()}
+                      >
+                        <FiEdit3 /> Cambiar
+                      </button>
+                      <button
+                        type="button"
+                        className="custom-upload-remove-btn"
+                        onClick={limpiarZip}
+                      >
+                        <FiTrash2 /> Quitar
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <span className="custom-upload-badge">
+                    <FiPlus /> Seleccionar instalador
+                  </span>
+                )}
+              </div>
+
+              {/* Tarjeta 2: Manual Técnico (PDF) */}
+              <div
+                className={`custom-upload-card ${archivoPdf ? 'has-file' : ''} ${arrastrandoPdf ? 'dragging' : ''}`}
+                onDragOver={(e) => { e.preventDefault(); setArrastrandoPdf(true); }}
+                onDragLeave={() => setArrastrandoPdf(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setArrastrandoPdf(false);
+                  const file = e.dataTransfer.files?.[0];
+                  if (file) setArchivoPdf(file);
+                }}
+                onClick={() => document.getElementById('archivo-pdf')?.click()}
+              >
+                <input
+                  id="archivo-pdf"
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  disabled={cargando}
+                  style={{ display: 'none' }}
+                  onChange={(e) => setArchivoPdf(e.target.files?.[0] || null)}
+                />
+
+                <div className="custom-upload-icon-circle">
+                  {archivoPdf ? <FiCheckCircle style={{ fontSize: 24 }} /> : <FiFileText style={{ fontSize: 22 }} />}
+                </div>
+
+                <div className="custom-upload-title">Manual Técnico para IA</div>
+                <div className="custom-upload-subtitle">Documento PDF (Indexación RAG)</div>
+
+                {archivoPdf ? (
+                  <div className="custom-upload-file-info" onClick={(e) => e.stopPropagation()}>
+                    <span className="custom-upload-file-name" title={archivoPdf.name}>
+                      {archivoPdf.name}
+                    </span>
+                    <span className="custom-upload-file-size">
+                      {formatearTamano(archivoPdf.size)}
+                    </span>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="custom-upload-badge"
+                        onClick={() => document.getElementById('archivo-pdf')?.click()}
+                      >
+                        <FiEdit3 /> Cambiar
+                      </button>
+                      <button
+                        type="button"
+                        className="custom-upload-remove-btn"
+                        onClick={limpiarPdf}
+                      >
+                        <FiTrash2 /> Quitar
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <span className="custom-upload-badge">
+                    <FiPlus /> Seleccionar manual PDF
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {cargando && (
+            <div style={{ marginTop: 5 }}>
               <div
                 style={{
-                  marginTop: 7,
-                  fontSize: 11,
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  fontSize: 12,
                   color: 'var(--color-text-muted)',
+                  marginBottom: 5,
                 }}
               >
-                El archivo ya fue enviado. El servidor
-                ahora está extrayendo el texto, generando
-                embeddings y guardando los vectores en
-                MongoDB Atlas.
+                <span>{fase}</span>
+                <span>{progreso}%</span>
               </div>
+
+              <div
+                style={{
+                  width: '100%',
+                  background: 'var(--color-border)',
+                  height: 8,
+                  borderRadius: 4,
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    width: `${progreso}%`,
+                    background: '#DD2226',
+                    height: '100%',
+                    transition: 'width 0.2s ease',
+                  }}
+                />
+              </div>
+
+              {archivoPdf && progreso >= 100 && (
+                <div
+                  style={{
+                    marginTop: 7,
+                    fontSize: 11,
+                    color: 'var(--color-text-muted)',
+                  }}
+                >
+                  El archivo ya fue enviado. El servidor
+                  ahora está extrayendo el texto, generando
+                  embeddings y guardando los vectores en
+                  MongoDB Atlas.
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="publicar__pie">
+            <span className={`publicar__resumen${archivosListos.length ? ' listo' : ''}`}>
+              {archivosListos.length
+                ? <><FiCheckCircle aria-hidden="true" /> Se publicará: {archivosListos.join(' e ')}</>
+                : 'Adjunta al menos un manual PDF o un instalador.'}
+            </span>
+            <button type="submit" className="profile-primary-button publicar__enviar" disabled={cargando}>
+              {cargando ? 'Procesando recurso…' : <><FiUploadCloud aria-hidden="true" /> Publicar recurso</>}
+            </button>
+          </div>
+        </form>
+
+        <aside className="publicar__lateral">
+          <div className="publicar__panel">
+            <h3>Cómo se publica</h3>
+            <ol className="publicar__pasos">
+              <li>
+                <span className="publicar__pasos-icono"><FiFileText aria-hidden="true" /></span>
+                <div><strong>Manual PDF</strong><p>El asistente lo lee y lo indexa para responder consultas sobre el recurso.</p></div>
+              </li>
+              <li>
+                <span className="publicar__pasos-icono"><FiPackage aria-hidden="true" /></span>
+                <div><strong>Instalador opcional</strong><p>ZIP o RAR que queda disponible para descarga.</p></div>
+              </li>
+              <li>
+                <span className="publicar__pasos-icono"><FiCpu aria-hidden="true" /></span>
+                <div><strong>Disponible en Recursos</strong><p>Lo verán los roles con acceso a Software y manuales.</p></div>
+              </li>
+            </ol>
+            <p className="publicar__nota"><FiLayers aria-hidden="true" /><span>Para subir una nueva versión de un recurso existente, usa <strong>Editar y versiones</strong> en su tarjeta de Recursos.</span></p>
+          </div>
+
+          <div className="publicar__panel">
+            <h3>Publicados recientemente</h3>
+            {recientes === null ? (
+              <ul className="publicar__recientes" aria-busy="true">
+                {[0, 1, 2].map((n) => <li key={n} className="publicar__reciente-esqueleto" />)}
+              </ul>
+            ) : recientes.length === 0 ? (
+              <p className="publicar__vacio">Aún no hay recursos publicados.</p>
+            ) : (
+              <ul className="publicar__recientes">
+                {recientes.map((r) => (
+                  <li key={r.id}>
+                    <span className="publicar__reciente-icono">{r.software ? <FiBox aria-hidden="true" /> : <FiBookOpen aria-hidden="true" />}</span>
+                    <div>
+                      <strong title={r.nombre}>{r.nombre}</strong>
+                      <small>
+                        {r.version ? `v${String(r.version).replace(/^v/i, '')} · ` : ''}
+                        <FiClock aria-hidden="true" /> {formatearFecha(r.fechaPublicacion || r.fechaCreacion)}
+                      </small>
+                    </div>
+                  </li>
+                ))}
+              </ul>
             )}
           </div>
-        )}
-
-        <button
-          type="submit"
-          disabled={cargando}
-          style={{
-            padding: 11,
-            background: cargando
-              ? 'var(--color-text-subtle)'
-              : '#DD2226',
-            color: '#fff',
-            border: 'none',
-            borderRadius: 4,
-            cursor: cargando
-              ? 'not-allowed'
-              : 'pointer',
-            fontWeight: 'bold',
-            marginTop: 5,
-            transition: 'background 0.2s',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 8,
-            fontSize: 14,
-          }}
-        >
-          {cargando ? (
-            'Procesando Recurso...'
-          ) : (
-            <>
-              <FiUploadCloud aria-hidden="true" style={{ fontSize: 18 }} />
-              Publicar Recurso Unificado
-            </>
-          )}
-        </button>
-      </form>
-    </div>
+        </aside>
+      </div>
+    </section>
   );
 }

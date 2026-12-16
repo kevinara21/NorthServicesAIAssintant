@@ -21,6 +21,10 @@ const path = require('path');
 const { connectDB, getDB } = require('../src/db/mongodb');
 const { db: firestore } = require('../src/firebaseAdmin');
 const ingesta = require('../src/services/ingesta.service');
+const rag = require('../src/services/rag.service');
+const { obtenerClavesGemini } = require('../src/utils/gemini');
+
+const COLECCION_RAG = 'rag_documents';
 
 const RAIZ = path.resolve(__dirname, '..');
 const COLECCION_CATEGORIAS = 'categorias_conocimiento';
@@ -39,22 +43,46 @@ function argumento(prefijo) {
 const DRY_RUN = process.argv.includes('--dry-run');
 const SOLO = argumento('--solo=');
 const COLECCION = argumento('--coleccion=');
+const MARKDOWN = argumento('--markdown=');
+const EXIGIR_MARKDOWN = process.argv.includes('--exigir-markdown');
+if (MARKDOWN && !SOLO) {
+  console.error('--markdown solo se puede usar junto con --solo=<id>.');
+  process.exit(1);
+}
 
 function rutaAbsoluta(rutaLocal) {
   return path.resolve(RAIZ, rutaLocal || '');
 }
 
+// Un manual largo (571 fragmentos) choca con el límite de peticiones por
+// minuto: sin reintentos fallaban cientos de embeddings. Se reintenta con
+// backoff y se alternan las claves configuradas (principal y respaldo).
+const MAX_REINTENTOS_EMBEDDING = 6;
+const CLAVES_EMBEDDING = obtenerClavesGemini();
+let turnoClave = 0;
+
 async function generarEmbedding(texto) {
-  const url = `https://generativelanguage.googleapis.com/v1/models/${MODELO}:embedContent?key=${process.env.GEMINI_API_KEY}`;
-  const respuesta = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content: { parts: [{ text: texto }] } })
-  });
-  const datos = await respuesta.json();
-  if (!respuesta.ok) throw new Error(`embedding: HTTP ${respuesta.status} ${JSON.stringify(datos).slice(0, 200)}`);
-  if (!Array.isArray(datos?.embedding?.values)) throw new Error('embedding: respuesta sin vector');
-  return datos.embedding.values;
+  let ultimoError = null;
+  for (let intento = 0; intento <= MAX_REINTENTOS_EMBEDDING; intento += 1) {
+    const clave = CLAVES_EMBEDDING[turnoClave++ % CLAVES_EMBEDDING.length];
+    try {
+      const respuesta = await fetch(`https://generativelanguage.googleapis.com/v1/models/${MODELO}:embedContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': clave },
+        body: JSON.stringify({ content: { parts: [{ text: texto }] } })
+      });
+      const datos = await respuesta.json().catch(() => ({}));
+      if (respuesta.ok && Array.isArray(datos?.embedding?.values)) return datos.embedding.values;
+      ultimoError = new Error(`embedding: HTTP ${respuesta.status} ${JSON.stringify(datos).slice(0, 200)}`);
+      // 4xx que no sea 429 no mejora reintentando.
+      if (respuesta.status >= 400 && respuesta.status < 500 && respuesta.status !== 429) throw ultimoError;
+    } catch (error) {
+      ultimoError = error;
+      if (/HTTP 4(?!29)\d\d/.test(error.message)) throw error;
+    }
+    await new Promise((resolver) => setTimeout(resolver, Math.min(60000, 2000 * 2 ** intento) + Math.random() * 1000));
+  }
+  throw ultimoError;
 }
 
 async function enConcurrencia(items, trabajador) {
@@ -140,18 +168,25 @@ async function reindexar(unidad) {
     console.log(`  [SKIP] Archivo físico no encontrado: ${unidad.ruta}`);
     return { estado: 'sin_archivo' };
   }
-  if (!unidad.coleccion) {
-    console.log(`  [SKIP] Sin colección de destino.`);
-    return { estado: 'sin_coleccion' };
-  }
 
   const buffer = fs.readFileSync(unidad.ruta);
   const extension = path.extname(unidad.nombreArchivo || '').toLowerCase();
-  const preparado = await ingesta.prepararContenidoIndexable({
-    buffer,
-    nombreArchivo: unidad.nombreArchivo,
-    extension,
-  });
+  // --markdown=<ruta>: usa un Markdown ya parseado (p. ej. guardado de una
+  // corrida anterior) en vez de volver a llamar a Gemini. Útil cuando la API
+  // está saturada y el parseo cae a pdf2json.
+  const preparado = MARKDOWN
+    ? { texto: fs.readFileSync(MARKDOWN, 'utf8'), formato: 'markdown', fuenteParser: 'gemini-markdown', modeloParser: 'markdown-guardado' }
+    : await ingesta.prepararContenidoIndexable({
+      buffer,
+      nombreArchivo: unidad.nombreArchivo,
+      extension,
+    });
+  // Si el parseo estructurado cae a pdf2json, no se pisa lo que ya hay con
+  // algo peor salvo que se pida explícitamente.
+  if (EXIGIR_MARKDOWN && preparado.formato !== 'markdown') {
+    console.log(`  [ERROR] El parseo cayó a ${preparado.fuenteParser}; NO se escribe nada (--exigir-markdown).`);
+    return { estado: 'error' };
+  }
   const fragmentos = ingesta.prepararFragmentos(preparado);
 
   if (!fragmentos.length) {
@@ -179,9 +214,10 @@ async function reindexar(unidad) {
     .map((embedding, indice) => (embedding.error ? null : { embedding, indice }))
     .filter(Boolean);
 
-  if (fallos.length) console.log(`  [AVISO] ${fallos.length} embeddings fallaron.`);
-  if (!vectores.length) {
-    console.log('  [ERROR] Ningún embedding salió bien; NO se borra nada.');
+  // Todo o nada: escribir solo los que salieron bien dejaba el manual con
+  // huecos (106 de 571 fragmentos) y borraba los anteriores.
+  if (fallos.length) {
+    console.log(`  [ERROR] ${fallos.length} de ${fragmentos.length} embeddings fallaron (${fallos[0].error}); NO se escribe ni se borra nada.`);
     return { estado: 'error' };
   }
 
@@ -208,12 +244,42 @@ async function reindexar(unidad) {
     return { estado: 'error' };
   }
 
-  // Borra e inserta en el mismo momento: si la inserción falla a mitad, el
-  // documento queda con menos fragmentos pero nunca con los dos pipelines a la vez.
-  const borrados = await getDB().collection(unidad.coleccion).deleteMany({ [unidad.clave]: unidad.id });
-  await getDB().collection(unidad.coleccion).insertMany(documentos, { ordered: false });
+  // Desde la migración al RAG unificado todo vive en `rag_documents`, no en
+  // una colección por categoría (antes el script escribía en la colección
+  // vieja y el chat nunca veía el reindexado). Se reindexa la MISMA versión
+  // que está vigente: los fragmentos se reemplazan por documentoId y no se
+  // tocan las demás versiones del historial.
+  const coleccionRag = getDB().collection(COLECCION_RAG);
+  const vigente = await coleccionRag.findOne(
+    { [unidad.clave]: unidad.id, activo: true },
+    { projection: { version: 1, versionId: 1, categoriaId: 1, categoriaNombre: 1, tipoFuente: 1, nombreManual: 1 } }
+  );
+  const version = vigente?.version || null;
+  const vectoresRag = documentos.map((documento) => ({
+    ...documento,
+    version,
+    versionId: vigente?.versionId || version,
+    nombreManual: vigente?.nombreManual || documento.nombreManual,
+    categoriaId: vigente?.categoriaId || documento.categoriaId || unidad.categoriaId || null,
+    categoriaNombre: vigente?.categoriaNombre || documento.categoriaNombre || null,
+    tipoFuente: vigente?.tipoFuente || 'categoria',
+  }));
+  const { escritos } = await rag.indexarVectores(vectoresRag);
 
-  console.log(`  [OK] ${unidad.coleccion}: -${borrados.deletedCount} +${documentos.length}`);
+  // Todo fragmento de esa versión que no se acaba de escribir sobra: los
+  // índices mayores si la fragmentación salió más corta, y los que tenían
+  // otro formato de documentoId (p. ej. "id:7" sin la versión en el id, que
+  // no los reemplaza el upsert y quedaban duplicados).
+  const idsEscritos = vectoresRag.map((vector) => (version
+    ? `${unidad.id}:${version}:${vector.indiceFragmento}`
+    : `${unidad.id}:${vector.indiceFragmento}`));
+  const sobrantes = await coleccionRag.deleteMany({
+    [unidad.clave]: unidad.id,
+    version,
+    documentoId: { $nin: idsEscritos },
+  });
+
+  console.log(`  [OK] ${COLECCION_RAG} (versión ${version || 'sin versión'}): ${escritos} escritos, ${sobrantes.deletedCount} sobrantes borrados`);
   return { estado: 'ok', fragmentos: documentos.length };
 }
 

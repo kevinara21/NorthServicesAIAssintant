@@ -1,9 +1,9 @@
 'use strict';
 
-const crypto = require('node:crypto');
-const { getDB, getDatabase } = require('../db/mongodb');
+const { hashContenido, similitudCoseno } = require('../utils/texto');
+const { obtenerClavesGemini } = require('../utils/gemini');
+const { getDatabase } = require('../db/mongodb');
 
-const COLLECTION_LEGACY_VECTORS = 'inventario_vectores';
 const COLLECTION_STATUS = 'inventario_sync_status';
 const DATABASE_INVENTARIOS = 'inventarios';
 const EMBEDDING_MODEL = process.env.INVENTARIO_EMBEDDING_MODEL || 'gemini-embedding-001';
@@ -26,9 +26,9 @@ const INVENTORIES = {
     label: 'Inventario MWD',
     database: DATABASE_INVENTARIOS,
     collection: 'inventario_mwd',
+    // `codigo` (id de MySQL) solo es la clave de sincronización: se guarda en
+    // el documento para el upsert pero no forma parte de los datos visibles.
     fields: [
-      'codigo',
-      'id',
       'tool_type',
       'tool_id',
       'location',
@@ -48,7 +48,7 @@ const INVENTORIES = {
       'ultimo_mantenimiento',
       'observaciones',
     ],
-    textFields: ['codigo', 'nombre', 'descripcion', 'estado', 'ubicacion', 'ultimo_mantenimiento', 'observaciones'],
+    textFields: ['nombre', 'descripcion', 'estado', 'ubicacion', 'ultimo_mantenimiento', 'observaciones'],
   },
   motores: {
     tipo: 'motor',
@@ -56,7 +56,6 @@ const INVENTORIES = {
     database: DATABASE_INVENTARIOS,
     collection: 'inventario_motores',
     fields: [
-      'codigo',
       'seccion_id',
       'tipo_equipo_id',
       'seccion',
@@ -78,7 +77,6 @@ const INVENTORIES = {
 };
 
 const running = new Map();
-let legacyMigrationPromise = null;
 let destinationTypesMigrationPromise = null;
 let ultimoInicioEmbedding = 0;
 
@@ -88,85 +86,23 @@ function obtenerColeccionVectores(tipo) {
   return getDatabase(inventario.database).collection(inventario.collection);
 }
 
-async function migrarVectoresLegados() {
-  if (legacyMigrationPromise) return legacyMigrationPromise;
-  legacyMigrationPromise = (async () => {
-    const dbPrincipal = getDB();
-    const nombresLegacy = [
-      { collection: COLLECTION_LEGACY_VECTORS, tipo: null },
-      { collection: 'inventario_mwd', tipo: 'mwd' },
-      { collection: 'inventario_motores', tipo: 'motor' },
-    ];
+// Proyección para las consultas que no usan el vector (~7–9 KB por registro).
+const SIN_VECTOR = Object.freeze({ projection: Object.freeze({ embedding: 0 }) });
 
-    for (const legacy of nombresLegacy) {
-      const colecciones = await dbPrincipal.listCollections(
-        { name: legacy.collection },
-        { nameOnly: true }
-      ).toArray();
-      if (!colecciones.length) continue;
-
-      const origen = dbPrincipal.collection(legacy.collection);
-      for (const key of ['mwd', 'motores']) {
-        const inventario = INVENTORIES[key];
-        const tiposOrigen = key === 'mwd' ? ['mwd'] : ['motor', 'motores'];
-        if (legacy.tipo && !tiposOrigen.includes(legacy.tipo)) continue;
-        const filtroOrigen = legacy.tipo ? {} : { tipo: { $in: tiposOrigen } };
-        const cantidadOrigen = await origen.countDocuments(filtroOrigen);
-        if (!cantidadOrigen) continue;
-
-        const destino = obtenerColeccionVectores(key);
-        const cursor = origen.find(filtroOrigen);
-        let lote = [];
-        while (await cursor.hasNext()) {
-          const doc = await cursor.next();
-          const { _id, ...campos } = doc;
-          lote.push({
-            replaceOne: {
-              filter: { _id },
-              replacement: { _id, ...campos, tipo: inventario.tipo },
-              upsert: true,
-            },
-          });
-          if (lote.length === 200) {
-            await destino.bulkWrite(lote, { ordered: false });
-            lote = [];
-          }
-        }
-        if (lote.length) await destino.bulkWrite(lote, { ordered: false });
-
-        const cantidadDestino = await destino.countDocuments({ tipo: inventario.tipo });
-        if (cantidadDestino < cantidadOrigen) {
-          throw new Error(`La migración antigua de ${key} quedó incompleta: ${cantidadDestino} de ${cantidadOrigen} registros copiados. Se conservó ${legacy.collection}.`);
-        }
-        if (PERMITIR_LIMPIEZA) {
-          await origen.deleteMany(filtroOrigen);
-          console.log(`[INVENTARIO] Migrados ${cantidadOrigen} vectores de north_services_db.${legacy.collection} a ${inventario.database}.${inventario.collection}.`);
-        } else {
-          console.warn(`[INVENTARIO] Copia verificada de ${legacy.collection}; limpieza omitida (PERMITIR_LIMPIEZA != true).`);
-        }
-      }
-
-      if (!PERMITIR_LIMPIEZA) {
-        // La copia ya se verificó; la colección antigua se conserva intacta.
-        continue;
-      }
-
-      if (await origen.countDocuments() === 0) {
-        await dbPrincipal.dropCollection(legacy.collection);
-        console.log(`[INVENTARIO] Colección anterior north_services_db.${legacy.collection} retirada.`);
-      } else if (legacy.tipo) {
-        throw new Error(`La colección antigua ${legacy.collection} contiene documentos sin migrar; se conservó para proteger los datos.`);
-      }
-    }
-  })().catch((error) => {
-    legacyMigrationPromise = null;
-    throw error;
-  });
-  return legacyMigrationPromise;
+// Las colecciones se crean una sola vez: antes cada pregunta al chat repetía
+// 3 listCollections (~0,5 s). Si falla, el siguiente llamado lo reintenta.
+let preparacionPromise = null;
+function prepararColeccionesInventario() {
+  if (!preparacionPromise) {
+    preparacionPromise = prepararColeccionesInventarioUnaVez().catch((error) => {
+      preparacionPromise = null;
+      throw error;
+    });
+  }
+  return preparacionPromise;
 }
 
-async function prepararColeccionesInventario() {
-  await migrarVectoresLegados();
+async function prepararColeccionesInventarioUnaVez() {
   const statusDB = getDatabase(DATABASE_INVENTARIOS);
   const statusCollections = await statusDB.listCollections({}, { nameOnly: true }).toArray();
   if (!statusCollections.some((collection) => collection.name === COLLECTION_STATUS)) {
@@ -232,10 +168,6 @@ function resumirErrorGemini(status, cuerpo) {
   return `Gemini embeddings respondió HTTP ${status}${mensaje ? `: ${mensaje}` : '.'}`;
 }
 
-function hashContenido(texto) {
-  return crypto.createHash('sha256').update(texto).digest('hex');
-}
-
 function obtenerConfiguracionPuente(tipo) {
   const inventario = INVENTORIES[tipo];
   if (!inventario) throw new Error('Tipo de inventario no válido.');
@@ -264,20 +196,6 @@ function normalizarValor(valor) {
   return String(valor).trim();
 }
 
-function obtenerCodigoVisible(tipo, row, codigoInterno) {
-  const especificado = normalizarValor(row.codigo_visible);
-  if (especificado) return especificado;
-  if (tipo !== 'mwd') return codigoInterno;
-
-  const identificadorExterno = normalizarValor(row.descripcion)
-    .match(/(?:^|;\s*)identificador externo\s+([^;]+)/i)?.[1]
-    ?.trim();
-  if (!identificadorExterno) return codigoInterno;
-  return /^\d+$/.test(identificadorExterno)
-    ? (identificadorExterno.replace(/^0+/, '') || '0')
-    : identificadorExterno;
-}
-
 function construirTextoPlano(tipo, metadata, fields) {
   const etiquetas = {
     nombre: 'nombre',
@@ -299,23 +217,43 @@ function construirTextoPlano(tipo, metadata, fields) {
     fecha_registro: 'fecha de registro',
   };
   const detalles = fields
-    .filter((field) => field !== 'codigo' && metadata[field])
-    .map((field) => `${etiquetas[field]} ${metadata[field]}`);
+    .filter((field) => metadata[field])
+    .map((field) => `${etiquetas[field] || field} ${metadata[field]}`);
   const nombre = tipo === 'mwd' ? 'Inventario MWD' : 'Inventario de motores';
-  const codigoVisible = metadata.codigo_visible || metadata.codigo;
-  return `${nombre}, código ${codigoVisible}${detalles.length ? `; ${detalles.join('; ')}` : ''}.`;
+  return `${nombre}${detalles.length ? `: ${detalles.join('; ')}` : ''}.`;
 }
 
 function obtenerClaveGemini() {
-  const clave = [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEY_FALLBACK]
-    .find((valor) => valor && !/^sk-/.test(String(valor).trim()));
+  const [clave] = obtenerClavesGemini();
   if (!clave) throw new Error('No está configurada una clave de Google Gemini para generar embeddings de inventario.');
   return clave;
 }
 
-async function generarEmbeddingInventario(texto) {
-  for (let intento = 0; intento <= EMBEDDING_MAX_RETRIES; intento += 1) {
-    await esperarIntervaloEmbedding();
+// Caché de vectores de preguntas del chat (las sincronizaciones no la usan).
+const CACHE_CONSULTAS_MAX = 200;
+const CACHE_CONSULTAS_TTL_MS = 30 * 60 * 1000;
+const cacheEmbeddingsConsulta = new Map();
+
+async function generarEmbeddingConsulta(pregunta) {
+  const clave = String(pregunta || '').trim().toLowerCase();
+  const cacheado = cacheEmbeddingsConsulta.get(clave);
+  if (cacheado && cacheado.expira > Date.now()) return cacheado.embedding;
+  const embedding = await generarEmbeddingInventario(clave, { consulta: true });
+  cacheEmbeddingsConsulta.delete(clave);
+  cacheEmbeddingsConsulta.set(clave, { embedding, expira: Date.now() + CACHE_CONSULTAS_TTL_MS });
+  if (cacheEmbeddingsConsulta.size > CACHE_CONSULTAS_MAX) {
+    cacheEmbeddingsConsulta.delete(cacheEmbeddingsConsulta.keys().next().value);
+  }
+  return embedding;
+}
+
+// `consulta`: pregunta del chat. No pasa por el intervalo de 1 s (pensado para
+// la sincronización masiva, hacía fila entre usuarios) y no espera minutos de
+// reintentos: si Gemini está limitado, el chat sigue con la búsqueda por texto.
+async function generarEmbeddingInventario(texto, { consulta = false } = {}) {
+  const maxReintentos = consulta ? 1 : EMBEDDING_MAX_RETRIES;
+  for (let intento = 0; intento <= maxReintentos; intento += 1) {
+    if (!consulta) await esperarIntervaloEmbedding();
     const response = await fetch(
       `https://generativelanguage.googleapis.com/v1/models/${encodeURIComponent(EMBEDDING_MODEL)}:embedContent?key=${encodeURIComponent(obtenerClaveGemini())}`,
       {
@@ -345,16 +283,18 @@ async function generarEmbeddingInventario(texto) {
     } catch {
       errorBody = null;
     }
-    if (response.status !== 429 || intento === EMBEDDING_MAX_RETRIES) {
+    if (response.status !== 429 || intento === maxReintentos) {
       throw new Error(resumirErrorGemini(response.status, errorBody));
     }
 
-    const delay = obtenerEsperaDeReintento(response, errorBody);
+    const delay = consulta
+      ? Math.min(obtenerEsperaDeReintento(response, errorBody), 2000)
+      : obtenerEsperaDeReintento(response, errorBody);
     if (delay > MAX_AUTOMATIC_RETRY_WAIT_MS) {
       const minutos = Math.ceil(delay / 60000);
       throw new Error(`Gemini indicó que la cuota no se restablecerá durante aproximadamente ${minutos} minutos. Se conservaron los lotes completados; espera ese plazo y vuelve a sincronizar.`);
     }
-    console.warn(`[INVENTARIO] Gemini aplicó un límite temporal; reintento ${intento + 1}/${EMBEDDING_MAX_RETRIES} en ${Math.ceil(delay / 1000)} segundos.`);
+    console.warn(`[INVENTARIO] Gemini aplicó un límite temporal; reintento ${intento + 1}/${maxReintentos} en ${Math.ceil(delay / 1000)} segundos.`);
     await esperar(delay);
   }
 }
@@ -440,13 +380,13 @@ async function ejecutarSincronizacion(tipo, config, job) {
       const lote = rows.slice(offset, offset + BATCH_SIZE);
       const operaciones = [];
       for (const row of lote) {
+        const codigo = normalizarValor(row.codigo);
         const metadata = Object.fromEntries(fields
           .map((field) => [field, normalizarValor(row[field])])
           .filter(([, value]) => value !== ''));
-        metadata.codigo_visible = obtenerCodigoVisible(tipo, row, metadata.codigo);
         const textoPlano = construirTextoPlano(tipo, metadata, textFields);
         const contenidoHash = hashContenido(textoPlano);
-        const existente = existentesPorCodigo.get(metadata.codigo);
+        const existente = existentesPorCodigo.get(codigo);
         const embeddingValido = Array.isArray(existente?.embedding) && existente.embedding.length === 768;
         const embeddingSinCambio = embeddingValido
           && existente.contenido_hash === contenidoHash
@@ -456,11 +396,11 @@ async function ejecutarSincronizacion(tipo, config, job) {
           : await generarEmbeddingInventario(textoPlano);
         operaciones.push({
           updateOne: {
-            filter: { tipo: tipoDocumento, codigo: metadata.codigo },
+            filter: { tipo: tipoDocumento, codigo },
             update: {
               $set: {
                 tipo: tipoDocumento,
-                codigo: metadata.codigo,
+                codigo,
                 texto_plano: textoPlano,
                 embedding,
                 contenido_hash: contenidoHash,
@@ -526,6 +466,9 @@ async function ejecutarSincronizacion(tipo, config, job) {
     console.error(`[INVENTARIO] Error al sincronizar ${tipo}:`, error.message);
   } finally {
     running.delete(tipo);
+    // Los totales y vectores del inventario cambiaron: se vuelven a leer.
+    disponibilidadCache = null;
+    vectoresEnMemoria.clear();
   }
 }
 
@@ -589,20 +532,6 @@ async function obtenerEstados() {
   return resultado;
 }
 
-function similitudCoseno(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return 0;
-  let producto = 0;
-  let normaA = 0;
-  let normaB = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    producto += a[i] * b[i];
-    normaA += a[i] ** 2;
-    normaB += b[i] ** 2;
-  }
-  if (!normaA || !normaB) return 0;
-  return producto / (Math.sqrt(normaA) * Math.sqrt(normaB));
-}
-
 function normalizarConsultaInventario(pregunta) {
   return String(pregunta || '')
     .normalize('NFD')
@@ -611,7 +540,12 @@ function normalizarConsultaInventario(pregunta) {
     .replace(/\bbaterias?\b/g, 'battery')
     .replace(/\bpulsars?\b/g, 'pulser')
     .replace(/\btransmisores?\b/g, 'transmiter')
-    .replace(/\btransmitters?\b/g, 'transmiter');
+    .replace(/\btransmitters?\b/g, 'transmiter')
+    // Laptops: errores de tipeo frecuentes ("laptos", "lapto", "lap top",
+    // "labtop") y sinónimos en español. Sin esto la pregunta no se reconocía
+    // como de inventario y caía en la búsqueda de documentos, que solo
+    // devuelve unos pocos fragmentos (por eso contaba 5 de 13 laptops).
+    .replace(/\b(?:lap\s?tops?|lap\s?tos?|labtops?|laptoos?|portatiles?|notebooks?)\b/g, 'laptops');
 }
 
 function normalizarTerminosEquipo(texto) {
@@ -719,7 +653,25 @@ const PALABRAS_INTENCION_INVENTARIO = new Set([
   'operativa', 'operativo', 'activo', 'activa', 'funcionando',
 ]);
 
+// Preguntas que nombran un equipo pero piden conocimiento, no registros:
+// "qué pasa si pongo 2 baterías por debajo del electrónico", "según el manual
+// de capacitación, cómo se conecta el pulser". Antes "qué pasa" coincidía con
+// el patrón de listado (`que\s+\w+`) y el atajo devolvía los Tool IDs en vez
+// de ir al RAG. Si la pregunta cita un documento o es conceptual, ningún
+// atajo del inventario la responde.
+const PATRON_REFERENCIA_DOCUMENTO = /\b(?:manual(?:es)?|capacitacion\w*|procedimiento\w*|instructivo\w*|norma\w*|guia\w*|documento\w*|(?:segun|de\s+acuerdo\s+(?:a|al|con))\s+(?!(?:el\s+|la\s+|los\s+|las\s+)?(?:inventario|registro|sistema|kit|rack))\w)/;
+const PATRON_PREGUNTA_CONCEPTUAL = /\b(?:que\s+(?:pasa|pasaria|sucede|sucederia|ocurre|ocurriria|hace|hacen|significa|funcion|riesgo\w*|precaucion\w*|cuidado\w*)|por\s*que|para\s+que|como\s+(?:se|funciona\w*|debo|puedo|hago|instal\w*|conect\w*|arm\w*|carg\w*|cambi\w*|coloc\w*|configur\w*|calibr\w*)|explica\w*|se\s+(?:debe|puede)|si\s+(?:pongo|coloco|conecto|uso|instalo|cambio|invierto|monto))\b/;
+
+function esPreguntaDeDocumentacion(pregunta) {
+  const texto = String(pregunta || '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase();
+  return PATRON_REFERENCIA_DOCUMENTO.test(texto) || PATRON_PREGUNTA_CONCEPTUAL.test(texto);
+}
+
 async function clasificarConsultaEquipoMWD(pregunta, contexto = []) {
+  if (esPreguntaDeDocumentacion(pregunta)) return null;
   const nombresEquipo = await obtenerNombresEquipoMWD();
   let preguntaEquipo = pregunta;
   let equipoEncontrado = buscarEquipoEnPregunta(pregunta, nombresEquipo)[0] || null;
@@ -785,6 +737,7 @@ async function clasificarConsultaEquipoMWD(pregunta, contexto = []) {
 }
 
 async function clasificarConsultasEquipoMWD(pregunta) {
+  if (esPreguntaDeDocumentacion(pregunta)) return [];
   const nombresEquipo = await obtenerNombresEquipoMWD();
   const equiposEncontrados = buscarEquipoEnPregunta(pregunta, nombresEquipo);
   if (equiposEncontrados.length < 2) return [];
@@ -846,20 +799,150 @@ function obtenerTerminosInventario(texto) {
     .filter((termino) => !PALABRAS_VACIAS_INVENTARIO.has(termino));
 }
 
+// Registros de MWD y Motores (sin embeddings) con caché corta: la ficha y el
+// contenido por ubicación se consultan en cada pregunta del chat y así no se
+// lee la base completa cada vez. 30 s de desfase es aceptable frente a la
+// sincronización del inventario.
+const CACHE_REGISTROS_MS = 30000;
+let cacheRegistros = { datos: null, hasta: 0, promesa: null };
+
+async function cargarRegistrosInventario() {
+  if (cacheRegistros.datos && Date.now() < cacheRegistros.hasta) return cacheRegistros.datos;
+  if (!cacheRegistros.promesa) {
+    cacheRegistros.promesa = (async () => {
+      await prepararColeccionesInventario();
+      const proyeccion = { projection: { codigo: 1, tipo: 1, metadata_original: 1 } };
+      const [mwd, motores] = await Promise.all([
+        obtenerColeccionVectores('mwd').find({ tipo: INVENTORIES.mwd.tipo }, proyeccion).toArray(),
+        obtenerColeccionVectores('motores').find({ tipo: INVENTORIES.motores.tipo }, proyeccion).toArray(),
+      ]);
+      cacheRegistros = { datos: { mwd, motores }, hasta: Date.now() + CACHE_REGISTROS_MS, promesa: null };
+      return cacheRegistros.datos;
+    })().catch((error) => {
+      cacheRegistros.promesa = null;
+      throw error;
+    });
+  }
+  return cacheRegistros.promesa;
+}
+
+// ============================================================
+// FICHA DE UNA HERRAMIENTA POR SU IDENTIFICADOR
+// ============================================================
+// "Información de la laptop 1H85041ZKZ", "batería 656", "motor #476": si la
+// pregunta trae un identificador que coincide EXACTAMENTE con un equipo del
+// inventario, se responde con una ficha fija (siempre los mismos campos y en
+// el mismo orden) en lugar de dejar que el modelo la redacte.
+//   - MWD: tool_id (3 o más caracteres, con algún dígito; también sin ceros
+//     iniciales: "656" encuentra "0656").
+//   - Motores: número de serie (con o sin "#").
+function normalizarIdentificador(valor) {
+  return String(valor || '').trim().toLowerCase().replace(/^#/, '').replace(/\s+/g, '');
+}
+
+async function buscarFichasPorIdentificador(pregunta) {
+  const texto = String(pregunta || '');
+  const tokens = texto.match(/#?[\p{L}\p{N}][\p{L}\p{N}\-/]*/gu) || [];
+  // También pares seguidos ("TMXD 1002"), porque algunos códigos llevan espacio.
+  const pares = tokens.slice(1).map((token, i) => `${tokens[i]}${token}`);
+  const candidatos = new Set(
+    [...tokens, ...pares]
+      .filter((token) => /\d/.test(token) && token.replace(/^#/, '').length >= 3)
+      .map(normalizarIdentificador)
+  );
+  if (!candidatos.size) return [];
+
+  const { mwd, motores } = await cargarRegistrosInventario();
+
+  const fichas = [];
+  for (const registro of mwd) {
+    const metadata = registro.metadata_original || {};
+    const identificador = normalizarIdentificador(metadata.tool_id);
+    const sinCeros = /^\d+$/.test(identificador) ? (identificador.replace(/^0+/, '') || '0') : identificador;
+    if (identificador && (candidatos.has(identificador) || candidatos.has(sinCeros))) {
+      fichas.push({ inventario: 'mwd', registro });
+    }
+  }
+  for (const registro of motores) {
+    const metadata = registro.metadata_original || {};
+    const serie = normalizarIdentificador(metadata.serial_number);
+    if (serie && candidatos.has(serie)) {
+      fichas.push({ inventario: 'motores', registro });
+    }
+  }
+  return fichas.slice(0, 5);
+}
+
+// ============================================================
+// CONTENIDO DE UN KIT O UBICACIÓN COMPLETA
+// ============================================================
+// "¿Qué hay en el Kit 03?", "equipos en Telemetrix", "qué tiene el Rack #04":
+// se busca el nombre de alguna ubicación REAL del inventario (MWD o Motores)
+// dentro de la pregunta y se devuelven todos sus registros, sin embeddings ni
+// modelo. Las ubicaciones se comparan sin tildes, sin "#" ni ceros a la
+// izquierda ("Rack #01" = "rack 1", "Kit 03" = "kit 3").
+function tokensUbicacion(texto) {
+  return String(texto || '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .match(/[a-z0-9]+/g)
+    ?.map((token) => (/^\d+$/.test(token) ? String(Number(token)) : token))
+    .filter((token) => token !== 'de')
+    || [];
+}
+
+function contieneSecuencia(tokens, buscados) {
+  if (!buscados.length || buscados.length > tokens.length) return false;
+  for (let i = 0; i <= tokens.length - buscados.length; i += 1) {
+    if (buscados.every((token, j) => tokens[i + j] === token)) return true;
+  }
+  return false;
+}
+
+async function buscarPorUbicacion(pregunta) {
+  const tokensPregunta = tokensUbicacion(pregunta);
+  if (!tokensPregunta.length) return null;
+
+  const { mwd, motores } = await cargarRegistrosInventario();
+  const ubicacionDe = (inventario, registro) => {
+    const metadata = registro.metadata_original || {};
+    return String((inventario === 'mwd' ? metadata.location || metadata.ubicacion : metadata.ubicacion) || '').trim();
+  };
+
+  // Se elige la ubicación más específica que aparece en la pregunta (la de
+  // más palabras: "Rack motores" antes que un posible "Rack").
+  const ubicaciones = new Map();
+  for (const [inventario, registros] of [['mwd', mwd], ['motores', motores]]) {
+    for (const registro of registros) {
+      const ubicacion = ubicacionDe(inventario, registro);
+      if (!ubicacion) continue;
+      const clave = `${inventario}|${tokensUbicacion(ubicacion).join(' ')}`;
+      if (!ubicaciones.has(clave)) ubicaciones.set(clave, { inventario, ubicacion, tokens: tokensUbicacion(ubicacion), registros: [] });
+      ubicaciones.get(clave).registros.push(registro);
+    }
+  }
+  const coincidencias = [...ubicaciones.values()]
+    .filter(({ tokens }) => contieneSecuencia(tokensPregunta, tokens))
+    .sort((a, b) => b.tokens.length - a.tokens.length);
+  if (!coincidencias.length) return null;
+  const masLarga = coincidencias[0].tokens.length;
+  return coincidencias.filter(({ tokens }) => tokens.length === masLarga);
+}
+
 async function buscarInventarioPorTexto(pregunta) {
   await prepararColeccionesInventario();
   const terminos = obtenerTerminosInventario(pregunta);
   if (!terminos.length) return [];
 
   const resultados = [];
-  for (const [key, inventario] of Object.entries(INVENTORIES)) {
-    const documentos = await obtenerColeccionVectores(key)
-      .find({ tipo: inventario.tipo })
-      .toArray();
+  const porInventario = await Promise.all(Object.entries(INVENTORIES).map(([key, inventario]) => (
+    obtenerColeccionVectores(key).find({ tipo: inventario.tipo }, SIN_VECTOR).toArray()
+  )));
+  for (const documentos of porInventario) {
     for (const documento of documentos) {
       const texto = obtenerTerminosInventario([
-        documento.codigo,
-        documento.metadata_original?.codigo_visible,
         documento.metadata_original?.nombre,
         documento.metadata_original?.ubicacion,
         ...Object.values(documento.metadata_original || {}),
@@ -878,22 +961,76 @@ async function buscarInventarioPorTexto(pregunta) {
     .slice(0, VECTOR_LIMIT);
 }
 
+// Totales e índice vectorial de cada inventario, en caché 60 s: antes eran
+// 2 countDocuments + 2 listSearchIndexes por cada pregunta.
+const DISPONIBILIDAD_TTL_MS = 60 * 1000;
+let disponibilidadCache = null;
+
+// Sin índice vectorial en Atlas, la búsqueda compara la pregunta con todos los
+// registros. Antes se descargaban en cada pregunta (~1–1,5 s); como son pocos,
+// se guardan 5 minutos en memoria y se renuevan al terminar una sincronización.
+const VECTORES_TTL_MS = 5 * 60 * 1000;
+const vectoresEnMemoria = new Map();
+
+async function obtenerVectoresEnMemoria(key, inventario, collection) {
+  const cache = vectoresEnMemoria.get(key);
+  if (cache && cache.expira > Date.now()) return cache.promesa;
+  const promesa = collection.find({ tipo: inventario.tipo, embedding: { $exists: true } })
+    .limit(4000)
+    .toArray();
+  vectoresEnMemoria.set(key, { promesa, expira: Date.now() + VECTORES_TTL_MS });
+  promesa.catch(() => vectoresEnMemoria.delete(key));
+  return promesa;
+}
+
+async function obtenerDisponibilidadInventarios() {
+  if (disponibilidadCache && disponibilidadCache.expira > Date.now()) return disponibilidadCache.valor;
+  const valor = await Promise.all(Object.entries(INVENTORIES).map(async ([key, inventario]) => {
+    const collection = obtenerColeccionVectores(key);
+    const total = await collection.countDocuments({ tipo: inventario.tipo });
+    let indiceDisponible = false;
+    if (total) {
+      try {
+        const indices = await collection.listSearchIndexes().toArray();
+        indiceDisponible = indices.some((indice) => indice.name === VECTOR_INDEXES[key]);
+      } catch (error) {
+        console.warn(`[INVENTARIO] No se pudo consultar el índice de ${key}; se utilizará búsqueda en memoria: ${error.message}`);
+      }
+    }
+    return { key, inventario, collection, total, indiceDisponible };
+  }));
+  disponibilidadCache = { valor, expira: Date.now() + DISPONIBILIDAD_TTL_MS };
+  return valor;
+}
+
 async function buscarInventario(pregunta, consultaClasificada = null) {
   await prepararColeccionesInventario();
   const consultaEquipo = consultaClasificada || await clasificarConsultaEquipoMWD(pregunta);
   if (consultaEquipo?.solicitaListado || consultaEquipo?.solicitaDescripcion || consultaEquipo?.solicitaNotas) {
     let documentos = await obtenerColeccionVectores('mwd')
-      .find(consultaEquipo.filtro)
+      .find(consultaEquipo.filtro, SIN_VECTOR)
       .toArray();
     if (consultaEquipo.terminosRegistro?.length) {
       documentos = documentos.filter((documento) => {
         const textoRegistro = normalizarConsultaInventario([
-          documento.codigo,
           documento.texto_plano,
           ...Object.values(documento.metadata_original || {}),
         ].filter(Boolean).join(' '));
         return consultaEquipo.terminosRegistro.every((termino) => textoRegistro.includes(termino));
       });
+    }
+    // Ubicación nombrada en la pregunta ("baterías en Telemetrix"): antes se
+    // ignoraba y se contaban las de todas las ubicaciones. El kit ya viene
+    // filtrado desde el clasificador.
+    if (!consultaEquipo.kit) {
+      const lugares = ((await buscarPorUbicacion(pregunta)) || []).filter(({ inventario }) => inventario === 'mwd');
+      if (lugares.length) {
+        const claves = new Set(lugares.map(({ tokens }) => tokens.join(' ')));
+        documentos = documentos.filter((documento) => claves.has(
+          tokensUbicacion(documento.metadata_original?.location || documento.metadata_original?.ubicacion).join(' ')
+        ));
+        consultaEquipo.ubicacionFiltrada = lugares.map(({ ubicacion }) => ubicacion).join(' y ');
+      }
     }
     if (consultaEquipo.filtroPorcentaje) {
       const { operador, valor } = consultaEquipo.filtroPorcentaje;
@@ -913,27 +1050,17 @@ async function buscarInventario(pregunta, consultaClasificada = null) {
     }
     return documentos
       .map((documento) => ({ ...documento, score: 1 }))
-      .sort((a, b) => String(a.metadata_original?.codigo_visible || a.codigo)
-        .localeCompare(String(b.metadata_original?.codigo_visible || b.codigo), undefined, { numeric: true }));
+      .sort((a, b) => String(a.codigo).localeCompare(String(b.codigo), undefined, { numeric: true }));
   }
 
-  const disponibles = await Promise.all(Object.entries(INVENTORIES).map(async ([key, inventario]) => {
-    const collection = obtenerColeccionVectores(key);
-    const total = await collection.countDocuments({ tipo: inventario.tipo });
-    return { key, inventario, collection, total };
-  }));
+  const [disponibles, queryVector] = await Promise.all([
+    obtenerDisponibilidadInventarios(),
+    generarEmbeddingConsulta(pregunta),
+  ]);
   if (disponibles.every(({ total }) => total === 0)) return [];
 
-  const queryVector = await generarEmbeddingInventario(pregunta);
-  const resultados = await Promise.all(disponibles.map(async ({ key, inventario, collection, total }) => {
+  const resultados = await Promise.all(disponibles.map(async ({ key, inventario, collection, total, indiceDisponible }) => {
     if (!total) return [];
-    let indiceDisponible = false;
-    try {
-      const indices = await collection.listSearchIndexes().toArray();
-      indiceDisponible = indices.some((indice) => indice.name === VECTOR_INDEXES[key]);
-    } catch (error) {
-      console.warn(`[INVENTARIO] No se pudo consultar el índice de ${key}; se utilizará búsqueda en memoria: ${error.message}`);
-    }
 
     if (indiceDisponible) {
       try {
@@ -965,9 +1092,7 @@ async function buscarInventario(pregunta, consultaClasificada = null) {
     if (total > 4000) {
       console.warn(`[INVENTARIO] No hay índice Atlas para ${key}; búsqueda en memoria limitada a 4000 de ${total} registros.`);
     }
-    const documentos = await collection.find({ tipo: inventario.tipo, embedding: { $exists: true } })
-      .limit(4000)
-      .toArray();
+    const documentos = await obtenerVectoresEnMemoria(key, inventario, collection);
     return documentos
       .map((documento) => ({ ...documento, score: similitudCoseno(queryVector, documento.embedding) }))
       .sort((a, b) => b.score - a.score)
@@ -975,19 +1100,6 @@ async function buscarInventario(pregunta, consultaClasificada = null) {
   }));
 
   return resultados.flat().sort((a, b) => b.score - a.score).slice(0, VECTOR_LIMIT);
-}
-
-async function buscarHerramientasPorKit(numeroKit) {
-  if (!/^\d+$/.test(String(numeroKit))) {
-    throw new Error('El número del kit debe ser numérico.');
-  }
-  await prepararColeccionesInventario();
-  return obtenerColeccionVectores('mwd')
-    .find({
-      tipo: INVENTORIES.mwd.tipo,
-      'metadata_original.ubicacion': new RegExp(`^kit\\s*0*${numeroKit}$`, 'i'),
-    })
-    .toArray();
 }
 
 async function buscarHerramientas(kits = []) {
@@ -1001,7 +1113,7 @@ async function buscarHerramientas(kits = []) {
       'metadata_original.ubicacion': new RegExp(`^kit\\s*0*${kit}$`, 'i'),
     }));
   }
-  return obtenerColeccionVectores('mwd').find(filtro).toArray();
+  return obtenerColeccionVectores('mwd').find(filtro, SIN_VECTOR).toArray();
 }
 
 async function buscarMotoresPorInspeccion(estado = null) {
@@ -1038,7 +1150,7 @@ async function buscarMotoresPorInspeccion(estado = null) {
     ];
   }
   return obtenerColeccionVectores('motores')
-    .find(filtro)
+    .find(filtro, SIN_VECTOR)
     .sort({ codigo: 1 })
     .toArray();
 }
@@ -1066,11 +1178,10 @@ async function buscarMotoresPorFechaRegistro(pregunta) {
     .find({
       tipo: INVENTORIES.motores.tipo,
       'metadata_original.fecha_registro': { $exists: true, $ne: '' },
-    })
+    }, SIN_VECTOR)
     .toArray();
   return documentos.filter((documento) => {
     const textoRegistro = textoNormalizado([
-      documento.codigo,
       documento.texto_plano,
       ...Object.values(documento.metadata_original || {}),
     ].join(' '));
@@ -1103,7 +1214,7 @@ function extraerFechaInspeccion(texto) {
 async function buscarUltimaInspeccionMotores() {
   await prepararColeccionesInventario();
   const documentos = await obtenerColeccionVectores('motores')
-    .find({ tipo: INVENTORIES.motores.tipo })
+    .find({ tipo: INVENTORIES.motores.tipo }, SIN_VECTOR)
     .toArray();
   const inspecciones = documentos.flatMap((documento) => {
     const metadata = documento.metadata_original || {};
@@ -1176,7 +1287,9 @@ async function obtenerTiposMotor() {
   return tiposMotorEnCache;
 }
 
-function contieneSecuencia(terminosConsulta, terminos) {
+// Antes se llamaba igual que la función de arriba y, por el hoisting, la
+// reemplazaba en todo el archivo (incluida la búsqueda por ubicación).
+function contieneSecuenciaTerminos(terminosConsulta, terminos) {
   return terminosConsulta.some((_, inicio) => (
     terminos.every((termino, indice) => terminosConsulta[inicio + indice] === termino)
   ));
@@ -1187,6 +1300,7 @@ function contieneSecuencia(terminosConsulta, terminos) {
  * de equipo del inventario de Motores (o el inventario completo); si no, null.
  */
 async function clasificarConsultaMotores(pregunta) {
+  if (esPreguntaDeDocumentacion(pregunta)) return null;
   const texto = normalizarConsultaInventario(pregunta);
   const pideConteo = /\b(?:cuant\w*|cantidad|numero|total|how\s+many)\b/.test(texto);
   const pideListado = /\b(?:cuales|lista\w*|enumer\w*|nombra\w*|muestra\w*|detall\w*)\b/.test(texto);
@@ -1200,7 +1314,7 @@ async function clasificarConsultaMotores(pregunta) {
   const terminos = terminosMotor(sinInventario);
   const tipos = await obtenerTiposMotor();
   const encontrados = tipos
-    .filter((tipo) => tipo.variantes.some((variante) => contieneSecuencia(terminos, variante)))
+    .filter((tipo) => tipo.variantes.some((variante) => contieneSecuenciaTerminos(terminos, variante)))
     .sort((a, b) => Math.max(...b.variantes.map((v) => v.length)) - Math.max(...a.variantes.map((v) => v.length)));
 
   const inventarioCompleto = !encontrados.length
@@ -1240,21 +1354,41 @@ async function buscarEquiposMotores({ tipos = [], seccion = null, estado = null 
     .localeCompare(String(b.codigo), undefined, { numeric: true }));
 }
 
+/**
+ * Identificador que se muestra al usuario para un registro de inventario.
+ * Nunca es la clave interna `codigo` (id de MySQL), que no aporta nada:
+ *   - MWD: el Tool ID.
+ *   - Motores: el número de serie; si falta, la descripción o el tipo.
+ */
+function identificadorVisible(registro, inventario = null) {
+  const m = registro?.metadata_original || {};
+  const esMwd = inventario ? inventario === 'mwd' : registro?.tipo === INVENTORIES.mwd.tipo;
+  if (esMwd) {
+    const toolId = normalizarValor(m.tool_id);
+    if (toolId && !/^(?:na|n\/a|sin-tool-id)$/i.test(toolId)) return toolId;
+    return `${m.tool_type || m.nombre || 'Herramienta'} sin Tool ID`;
+  }
+  if (m.serial_number) return `Serie ${m.serial_number}`;
+  return m.descripcion || m.nombre || 'Equipo sin serie';
+}
+
 module.exports = {
+  identificadorVisible,
   clasificarConsultaMotores,
   buscarEquiposMotores,
   iniciarSincronizacion,
   obtenerEstados,
   buscarInventario,
   obtenerPorcentajeInventario,
-  buscarHerramientasPorKit,
   buscarHerramientas,
   buscarMotoresPorInspeccion,
   buscarMotoresPorFechaRegistro,
   buscarUltimaInspeccionMotores,
   buscarInventarioPorTexto,
+  buscarFichasPorIdentificador,
+  buscarPorUbicacion,
   clasificarConsultaEquipoMWD,
   clasificarConsultasEquipoMWD,
   esConsultaAmbiguaConteoKits,
-  prepararColeccionesInventario,
+  esPreguntaDeDocumentacion,
 };

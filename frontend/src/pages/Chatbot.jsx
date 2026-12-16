@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { FiDownload, FiSettings, FiTrash2, FiVolume2, FiVolumeX } from 'react-icons/fi';
+import { FiCheck, FiCopy, FiDownload, FiExternalLink, FiSettings, FiTrash2, FiVolume2, FiVolumeX } from 'react-icons/fi';
 import {
   MdHeadset, MdHeadsetOff, MdStop, MdVolumeUp,
   MdThumbUp, MdThumbDown, MdOutlineThumbUp, MdOutlineThumbDown,
@@ -168,12 +168,25 @@ const PATRON_TITULO = /^\s*#{1,6}\s+(.*)$/;
 
 // Con `guia` (lectura en voz alta) cada palabra visible se numera en orden y
 // se resalta la que coincide con guia.objetivo. El orden es el mismo que el de
-// palabrasParaVoz: las viñetas no se leen ni se cuentan, y los ** tampoco.
+// palabrasParaVoz, que usa este mismo recorrido (lineasVisibles): las viñetas
+// no se leen ni se cuentan, y los ** tampoco.
 function renderizarPalabrasConGuia(texto, prefijo, guia) {
   return String(texto).split(/(\s+)/).map((token, i) => {
-    if (!token || /^\s+$/.test(token)) return token;
-    const indice = guia.contador;
-    guia.contador += 1;
+    if (!token) return token;
+    if (/^\s+$/.test(token)) {
+      guia.continua = false;
+      return token;
+    }
+    // Una palabra partida por la negrita ("**Nota**:") es UNA sola palabra,
+    // igual que para la voz: el trozo que sigue sin espacio usa el mismo índice.
+    let indice;
+    if (guia.continua && i === 0) {
+      indice = guia.contador - 1;
+    } else {
+      indice = guia.contador;
+      guia.contador += 1;
+    }
+    guia.continua = true;
     if (indice === guia.objetivo) {
       return <mark key={`${prefijo}-g${i}`} className="chat-guia-palabra">{token}</mark>;
     }
@@ -182,6 +195,8 @@ function renderizarPalabrasConGuia(texto, prefijo, guia) {
 }
 
 function renderizarInline(texto, prefijo, guia = null) {
+  // Cada línea empieza una palabra nueva.
+  if (guia) guia.continua = false;
   const pintar = (fragmento, llave) => (guia
     ? renderizarPalabrasConGuia(fragmento, llave, guia)
     : renderizarTextoEnriquecido(fragmento));
@@ -242,6 +257,26 @@ function analizarBloquesRespuesta(texto) {
   return bloques;
 }
 
+// Líneas de texto en el MISMO orden en que renderizarRespuestaBot las pinta
+// (títulos, párrafos, elementos y subelementos de lista), sin viñetas ni **.
+// La lectura en voz alta parte de aquí, así cada palabra resaltada es
+// exactamente una palabra de la narración.
+const PATRON_NEGRITA = /\*\*([^*\n]+?)\*\*/g;
+function lineasVisibles(texto) {
+  const lineas = [];
+  analizarBloquesRespuesta(texto).forEach((bloque) => {
+    if (bloque.tipo === 'titulo') lineas.push(bloque.texto);
+    else if (bloque.tipo === 'p') lineas.push(...bloque.lineas);
+    else {
+      bloque.items.forEach((item) => {
+        lineas.push(item.texto);
+        item.hijos.forEach((hijo) => lineas.push(hijo.texto));
+      });
+    }
+  });
+  return lineas.map((linea) => String(linea).replace(PATRON_NEGRITA, '$1'));
+}
+
 // palabraGuia: índice de la palabra que se está leyendo en voz alta (o null).
 function renderizarRespuestaBot(texto, palabraGuia = null) {
   const bloques = analizarBloquesRespuesta(texto);
@@ -286,6 +321,20 @@ function renderizarRespuestaBot(texto, palabraGuia = null) {
   );
 }
 
+// Respuesta del bot memorizada: mientras llega una respuesta nueva (decenas de
+// actualizaciones por segundo) o se lee otra en voz alta, los mensajes
+// anteriores ya no se vuelven a analizar ni a dibujar; solo cambia el mensaje
+// cuyo texto o palabra resaltada cambió.
+const RespuestaBot = React.memo(function RespuestaBot({ texto, palabraGuia }) {
+  return renderizarRespuestaBot(texto, palabraGuia);
+});
+
+// Mensajes que se guardan en el navegador (los más recientes).
+const MAX_HISTORIAL_GUARDADO = 100;
+// El guardado espera a que el texto deje de cambiar: antes se serializaba
+// todo el historial en cada fragmento recibido durante la respuesta.
+const ESPERA_GUARDADO_MS = 800;
+
 // ============================================================================
 // Componente principal
 // ============================================================================
@@ -308,6 +357,39 @@ export default function Chatbot({
   }, []);
 
   const descargarArchivo = useDescarga();
+  const [mensajeCopiado, setMensajeCopiado] = useState(null);
+  const temporizadorCopiadoRef = useRef(null);
+
+  // Copia la respuesta sin el formato Markdown (** , #, viñetas con *).
+  // En la red local (http://IP) el navegador no ofrece navigator.clipboard
+  // porque no es un contexto seguro; ahí se usa el método clásico.
+  const copiarRespuesta = async (texto, indice) => {
+    const limpio = limpiarFormatoRespuesta(String(texto || '')).trim();
+    let copiado = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(limpio);
+        copiado = true;
+      }
+    } catch {
+      copiado = false;
+    }
+    if (!copiado) {
+      const area = document.createElement('textarea');
+      area.value = limpio;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      try { copiado = document.execCommand('copy'); } catch { copiado = false; }
+      area.remove();
+    }
+    if (!copiado) return;
+    setMensajeCopiado(indice);
+    clearTimeout(temporizadorCopiadoRef.current);
+    temporizadorCopiadoRef.current = setTimeout(() => setMensajeCopiado(null), 2000);
+  };
   const [pregunta, setPregunta] = useState('');
   const [configAbierta, setConfigAbierta] = useState(false);
   const configRef = useRef(null);
@@ -488,100 +570,101 @@ export default function Chatbot({
   // Las viñetas y números de lista al inicio de línea no se leen ("guion",
   // "uno punto"): la lista ya se ve en pantalla y así el sombreado cuenta las
   // mismas palabras que renderizarRespuestaBot.
-  const limpiarTextoParaVoz = (texto) => String(texto || '')
-    .replace(/^[ \t]*(?:[-*•]|\d+[.)])[ \t]+/gm, '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/[*_`#>|~]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  // Diccionario de unidades y siglas técnicas de perforación / MWD-LWD.
-  // El TTS del navegador pronuncia muy mal las unidades compuestas y las
-  // abreviaturas (Ft/Lbs, PSI, RPM, GPM...), así que se reemplazan por su
-  // lectura en español antes de enviar el texto a la voz. Se aplica DESPUÉS
-  // de limpiarTextoParaVoz para que el sombreado y la narración coincidan.
-  const DICCIONARIO_UNIDADES_TECNICAS = [
-    // Códigos de equipos de 5 o más dígitos (por ejemplo, los electrónicos
-    // 101113 o 101119): la voz los confundía con fechas ("10/11/19"). Se leen
-    // dígito por dígito, separados por un espacio fino (U+202F) que la voz
-    // respeta pero que no parte la palabra, así el sombreado sigue alineado.
-    // No toca decimales ni cifras con separador de miles (480.00, 1,500).
-    [/(?<![\d.,])\d{5,}(?![.,]?\d)/g, (codigo) => codigo.split('').join(' ')],
-    // Torque y fuerza. Cada reemplazo es UNA sola palabra para que el número
-    // de tokens no cambie y el sombreado quede alineado con el texto visible.
-    [/\bft[\s/.-]*lbs?\b/gi, 'pieslibra'],
-    [/\bft[\s/.-]*lb\b/gi, 'pieslibra'],
-    [/\blbs?[\s/.-]*ft\b/gi, 'libraspie'],
-    [/\bN[\s/.-]*m\b/g, 'newtonmetro'],
-    [/\bkN[\s/.-]*m\b/g, 'kilonewtonmetro'],
-    [/\bkg[\s/.-]*m\b/gi, 'kilogramometro'],
-    [/\blbf\b/gi, 'libras'],
-    [/\bkgf\b/gi, 'kilogramos'],
-    [/\bWOB\b/g, 'WOB'],
-    [/\bTOB\b/g, 'TOB'],
-    // Presión
-    [/\bkg[\s/.-]*cm2\b/gi, 'kilogramospercentímetrouadrado'],
-    [/\bkg[\s/.-]*cm²\b/gi, 'kilogramospercentímetrouadrado'],
-    [/\bpsi\b/gi, 'psí'],
-    [/\bkpa\b/gi, 'kilopascal'],
-    [/\bmpa\b/gi, 'megapascal'],
-    [/\bbar\b/gi, 'bar'],
-    [/\bGPM\b/g, 'galonesminuto'],
-    [/\bLPM\b/g, 'litrosminuto'],
-    // Velocidad y rotación
-    [/\brpm\b/gi, 'rpm'],
-    [/\bROP\b/g, 'ROP'],
-    [/\bm[\s/.-]*h\b/gi, 'metroshora'],
-    [/\bm[\s/.-]*s\b/gi, 'metrosporsegundo'],
-    [/\bft[\s/.-]*h\b/gi, 'pieshora'],
-    [/\bft[\s/.-]*min\b/gi, 'piesminuto'],
-    // Longitud y diámetro
-    [/\bmm\b/gi, 'milímetros'],
-    [/\bcm\b/gi, 'centímetros'],
-    [/\bkm\b/gi, 'kilómetros'],
-    [/\bin\b/gi, 'pulgadas'],
-    [/\bfeet\b/gi, 'pies'],
-    [/\bft\b/gi, 'pies'],
-    [/\bOD\b/g, 'OD'],
-    [/\bID\b/g, 'ID'],
-    [/\bBHA\b/g, 'BHA'],
-    [/\bTD\b/g, 'TD'],
-    [/\bMD\b/g, 'MD'],
-    [/\bTVD\b/g, 'TVD'],
-    // Peso y volumen
-    [/\bkg\b/gi, 'kilogramos'],
-    [/\blb\b/gi, 'libras'],
-    [/\bm3\b/gi, 'metroscúbicos'],
-    // Las unidades de una sola letra (L, V, A) solo se expanden cuando van
-    // después de una cifra y un espacio: "5 L", "12 A". Si se aplicaran a
-    // cualquier palabra suelta, la razón social "S.R.L." se leería
-    // "S.R.litros" y "S.A." como "S.amperios". El grupo conserva la cifra y el
-    // espacio, y el número de palabras no cambia, así que el sombreado sigue
-    // alineado con el texto visible.
-    [/(\d\s+)L\b/g, '$1litros'],
-    [/\bgal\b/gi, 'galones'],
-    [/\bbbl\b/gi, 'barriles'],
-    // Temperatura y eléctrico
-    [/\b°C\b/g, 'gradoscentígrados'],
-    [/\b°F\b/g, 'gradosfahrenheit'],
-    [/(\d\s+)V\b/g, '$1voltios'],
-    [/(\d\s+)A\b/g, '$1amperios'],
-    [/\bHz\b/g, 'hertz'],
-    [/\bkHz\b/g, 'kilohertz'],
+  // Unidades y siglas técnicas de perforación / MWD-LWD. El TTS del navegador
+  // pronuncia mal las unidades compuestas y las abreviaturas (Ft/Lbs, PSI,
+  // GPM...), así que se dicen en español. Se aplican a UNA palabra visible a
+  // la vez: lo que se dice puede tener varias palabras sin descuadrar el
+  // resaltado, porque cada palabra visible conserva su propio índice.
+  const UNIDADES_HABLADAS = [
+    [/\bft[\s/.-]*lbs?\b/gi, 'pies libra'],
+    [/\blbs?[\s/.-]*ft\b/gi, 'libras pie'],
+    [/\bkN[\s/.-]*m\b/g, 'kilonewton metro'],
+    [/\bN[\s/.-]*m\b/g, 'newton metro'],
+    [/\bkg[\s/.-]*cm(?:2|²)\b/gi, 'kilogramos por centímetro cuadrado'],
+    [/\bkg[\s/.-]*m\b/gi, 'kilogramo metro'],
+    [/\blbf\b/gi, 'libras fuerza'],
+    [/\bkgf\b/gi, 'kilogramos fuerza'],
+    [/\bpsi\b/gi, 'psi'],
+    [/\bkpa\b/gi, 'kilopascales'],
+    [/\bmpa\b/gi, 'megapascales'],
+    [/\bGPM\b/g, 'galones por minuto'],
+    [/\bLPM\b/g, 'litros por minuto'],
+    [/\bm[/.-]h\b/gi, 'metros por hora'],
+    [/\bm[/.-]s\b/gi, 'metros por segundo'],
+    [/\bft[\s/.-]*h(?:r)?\b/gi, 'pies por hora'],
+    [/\bft[\s/.-]*min\b/gi, 'pies por minuto'],
+    [/^mm$/i, 'milímetros'],
+    [/^cm$/i, 'centímetros'],
+    [/^km$/i, 'kilómetros'],
+    [/^in$/i, 'pulgadas'],
+    [/^(?:feet|ft)$/i, 'pies'],
+    [/^kg$/i, 'kilogramos'],
+    [/^lbs?$/i, 'libras'],
+    [/^m3$/i, 'metros cúbicos'],
+    [/^gal$/i, 'galones'],
+    [/^bbl$/i, 'barriles'],
+    [/°C$/, ' grados centígrados'],
+    [/°F$/, ' grados Fahrenheit'],
+    [/^Hz$/, 'hertz'],
+    [/^kHz$/, 'kilohertz'],
   ];
+  // "5 L", "12 V", "3 A": solo con una cifra delante, para no leer "S.R.L."
+  // como "S.R.litros".
+  const UNIDADES_TRAS_CIFRA = { L: 'litros', V: 'voltios', A: 'amperios' };
 
-  const normalizarUnidades = (texto) => DICCIONARIO_UNIDADES_TECNICAS.reduce(
-    (acumulado, [patron, reemplazo]) => acumulado.replace(patron, reemplazo),
-    String(texto || '')
-  );
+  // Lo que la voz dice por UNA palabra visible.
+  //  - Quita símbolos que no se leen (*, `, #, |, ~, >) y el guion bajo
+  //    ("ZBOOK_SURESHOT" se dice "ZBOOK SURESHOT").
+  //  - Números de 5 o más cifras (101119) se dicen dígito por dígito: la voz
+  //    los confundía con fechas.
+  //  - Códigos que mezclan letras y números (2MQ450072T, TMXD1001) se dicen
+  //    carácter por carácter: si no, la voz a veces junta los dígitos en una
+  //    cifra enorme y a veces los deletrea.
+  const hablarPalabra = (visible, anterior = '') => {
+    const limpia = String(visible)
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/[*`#|~>]/g, '')
+      .replace(/_/g, ' ')
+      .trim();
+    if (!limpia) return '';
+    // Separadores de las fichas ("Operative · 44%", "656 — Operative"): no se
+    // leen, solo marcan una pausa.
+    if (/^[—–·•|]+$/.test(limpia)) return ',';
+    if (/^S\/\.?$/i.test(limpia)) return 'soles';
+    const cifraAntes = /^\d+(?:[.,]\d+)?$/.test(String(anterior).replace(/[^\d.,]/g, '') || 'x');
+    return limpia.split(/\s+/).map((parte) => {
+      const piezas = parte.match(/^([^\p{L}\p{N}°]*)(.*?)([^\p{L}\p{N}%°]*)$/u) || ['', '', parte, ''];
+      let [, antes, nucleo, despues] = piezas;
+      if (cifraAntes && UNIDADES_TRAS_CIFRA[nucleo]) {
+        nucleo = UNIDADES_TRAS_CIFRA[nucleo];
+      } else if (/^\d{5,}$/.test(nucleo)) {
+        nucleo = nucleo.split('').join(' ');
+      } else if (nucleo.length >= 3 && /^[\p{L}\p{N}]+$/u.test(nucleo) && /\d/.test(nucleo) && /\p{L}/u.test(nucleo)) {
+        nucleo = nucleo.toUpperCase().split('').join(' ');
+      } else {
+        nucleo = UNIDADES_HABLADAS.reduce((acumulado, [patron, reemplazo]) => acumulado.replace(patron, reemplazo), nucleo);
+      }
+      return `${antes}${nucleo}${despues}`;
+    }).join(' ').trim();
+  };
 
-  // Texto final que se envía a la voz (limpieza + unidades normalizadas).
-  const textoParaNarracion = (texto) => normalizarUnidades(limpiarTextoParaVoz(texto));
-
-  // Palabras que se sombrean al leer: se derivan SIEMPRE de textoParaNarracion,
-  // el mismo texto que se narra, para que el índice del guía y el del
-  // temporizador coincidan exactamente.
-  const palabrasParaVoz = (texto) => textoParaNarracion(texto).split(' ').filter(Boolean);
+  // Una entrada por cada palabra VISIBLE (mismo recorrido y mismo corte por
+  // espacios que el render), con lo que la voz dice por ella. Al final de
+  // cada línea se agrega una coma para que la voz haga una pausa entre
+  // elementos de una lista. Por construcción, el índice i de esta lista es
+  // el índice i que resalta el render: no pueden descuadrarse.
+  const palabrasParaVoz = (texto) => {
+    const palabras = [];
+    lineasVisibles(texto).forEach((linea) => {
+      const tokens = linea.split(/\s+/).filter(Boolean);
+      tokens.forEach((token, i) => {
+        let hablada = hablarPalabra(token, tokens[i - 1] || '');
+        if (i === tokens.length - 1 && hablada && !/[.,;:!?…]$/.test(hablada)) hablada += ',';
+        palabras.push(hablada);
+      });
+    });
+    return palabras;
+  };
 
   // Devuelve la voz elegida en VOCES_BOT[INDICE_VOZ_BOT] si existe en el sistema.
   const elegirVozDelBot = (voces) => {
@@ -608,15 +691,15 @@ export default function Chatbot({
       || null;
   };
 
-  const narrarTexto = (limpio, indice) => {
+  const narrarTexto = (texto, indice) => {
     const sintesis = window.speechSynthesis;
     const rate = 1.25;
     let arranco = false;
     let reintentoHecho = false;
 
-    // Palabras del texto limpio (mismo criterio que el render del guía).
-    const palabras = palabrasParaVoz(limpio);
-    if (!palabras.length) return false;
+    // Lo que se dice por cada palabra visible (mismo índice que el render).
+    const palabras = palabrasParaVoz(texto);
+    if (!palabras.some((palabra) => palabra.trim())) return false;
 
     // La respuesta se narra por FRASES (una utterance por frase, todas en
     // cola). Cada onstart es un punto real de sincronización: el sombreado se
@@ -632,9 +715,30 @@ export default function Chatbot({
       const corteNatural = finDeFrase.test(palabra) && largo >= 3;
       const corteComa = /,$/.test(palabra) && largo >= 14;
       if (esUltima || corteNatural || corteComa || largo >= 28) {
-        frases.push({ desde: inicioFrase, hasta: i, texto: palabras.slice(inicioFrase, i + 1).join(' ') });
+        frases.push({ desde: inicioFrase, hasta: i });
         inicioFrase = i + 1;
       }
+    });
+    // Una frase sin nada que decir (solo símbolos como "—") no dispara
+    // onstart/onend en algunos navegadores y trabaría la lectura: se une a
+    // la frase anterior (o a la siguiente si es la primera).
+    const tieneVoz = ({ desde, hasta }) => palabras.slice(desde, hasta + 1).some((palabra) => palabra.trim());
+    for (let k = frases.length - 1; k >= 0; k -= 1) {
+      if (tieneVoz(frases[k]) || frases.length === 1) continue;
+      if (k > 0) frases[k - 1].hasta = frases[k].hasta;
+      else frases[k + 1].desde = frases[k].desde;
+      frases.splice(k, 1);
+    }
+    // `texto`: lo que se dice en la frase. `inicios`: dónde empieza cada
+    // palabra dentro de ese texto, para traducir el índice de carácter de
+    // onboundary a la palabra visible.
+    frases.forEach((frase) => {
+      const hablado = palabras.slice(frase.desde, frase.hasta + 1);
+      const inicios = [];
+      let posicionTexto = 0;
+      hablado.forEach((parte) => { inicios.push(posicionTexto); posicionTexto += parte.length + 1; });
+      frase.texto = hablado.join(' ');
+      frase.inicios = inicios;
     });
 
     // Sesión de lectura: si se cancela o empieza otra, las utterances viejas
@@ -652,10 +756,35 @@ export default function Chatbot({
     // Estimación base de la duración de cada palabra (voz es-ES). Solo es un
     // punto de partida: `escala` se recalibra con la duración real de cada
     // frase terminada, así se adapta a la velocidad del teléfono y de la voz.
-    const duracionBase = (palabra) => Math.max(
-      180,
-      (palabra.replace(/[^\p{L}\p{N}]/gu, '').length + 2) / (26 * rate) * 1000
-    );
+    //
+    // Una "palabra" visible puede sonar como varias: siglas que se deletrean
+    // (MWD = "eme doble-uve de"), nombres de archivo (North-Services-...pdf),
+    // códigos (TMXD1001) y números leídos dígito por dígito. Antes se medían
+    // solo por letras y el sombreado se adelantaba a la voz en esos textos.
+    const MS_LETRA = 1000 / (26 * rate);
+    const duracionParte = (parte) => {
+      const limpia = parte.replace(/[^\p{L}\p{N}]/gu, '');
+      if (!limpia) return 0;
+      // Número: un dígito suelto ("2", o cada dígito de un código largo) o
+      // una cifra corta que se lee como palabra ("ciento setenta y cuatro").
+      if (/^\d+$/.test(limpia)) return (limpia.length === 1 ? 260 : 120 + limpia.length * 230) / rate;
+      // Letra suelta de un código: se dice su nombre ("eme", "cu", "hache").
+      if (limpia.length === 1) return 260 / rate;
+      const letras = limpia.replace(/\d/g, '');
+      const digitos = limpia.length - letras.length;
+      // Sigla: mayúsculas cortas o sin vocales (MWD, GPS, pdf): se deletrea.
+      const esSigla = (/^[A-ZÑ]{2,5}$/.test(letras) && limpia === limpia.toUpperCase())
+        || (letras.length > 1 && !/[aeiouáéíóúü]/i.test(letras));
+      const msLetras = esSigla ? letras.length * 270 / rate : (letras.length + 2) * MS_LETRA;
+      return msLetras + digitos * 260 / rate;
+    };
+    const duracionBase = (palabra) => {
+      const partes = String(palabra).split(/[\s\-_./\\]+/).filter(Boolean);
+      if (!partes.length) return 60; // símbolo que no se dice ("—")
+      const total = partes.reduce((suma, parte) => suma + duracionParte(parte), 0)
+        + Math.max(0, partes.length - 1) * 90; // pausa breve entre partes
+      return Math.max(160, total);
+    };
     const pausaInterna = (palabra) => {
       if (/[,;:]$/.test(palabra)) return 380;
       if (/\//.test(palabra)) return 220;
@@ -726,10 +855,8 @@ export default function Chatbot({
         if (!esSesionActiva()) return;
         boundaryReal = true;
         detenerTemporizador();
-        const hasta = frase.texto.slice(0, event.charIndex);
-        const palabrasAntes = hasta.split(/\s+/).filter(Boolean).length;
-        const enInicioDePalabra = hasta === '' || /\s$/.test(hasta);
-        const local = enInicioDePalabra ? palabrasAntes : Math.max(palabrasAntes - 1, 0);
+        let local = 0;
+        while (local + 1 < frase.inicios.length && frase.inicios[local + 1] <= event.charIndex) local += 1;
         setPalabraLeyendo(Math.min(frase.desde + local, frase.hasta));
       };
       utterance.onend = () => {
@@ -797,8 +924,7 @@ export default function Chatbot({
   // que el botón "Escuchar" de cada respuesta siempre funcione.
   const hablarTexto = (texto, indice = null) => {
     if (typeof window === 'undefined' || !window.speechSynthesis) return false;
-    const limpio = textoParaNarracion(texto);
-    if (!limpio) return false;
+    if (!palabrasParaVoz(texto).some((palabra) => palabra.trim())) return false;
     const sintesis = window.speechSynthesis;
 
     try {
@@ -816,14 +942,14 @@ export default function Chatbot({
         if (ejecutado) return;
         ejecutado = true;
         sintesis.removeEventListener?.('voiceschanged', iniciar);
-        narrarTexto(limpio, indice);
+        narrarTexto(texto, indice);
       };
       sintesis.addEventListener?.('voiceschanged', iniciar);
       setTimeout(iniciar, 700);
       return true;
     }
 
-    return narrarTexto(limpio, indice);
+    return narrarTexto(texto, indice);
   };
 
   const detenerVoz = () => {
@@ -924,18 +1050,37 @@ export default function Chatbot({
     }
   }, [claveHistorial]);
 
+  const guardarHistorialPendienteRef = useRef(null);
   useEffect(() => {
-    try {
-      if (historial.length === 0) {
-        localStorage.removeItem(claveHistorial);
-        return;
+    const guardar = () => {
+      guardarHistorialPendienteRef.current = null;
+      try {
+        if (historial.length === 0) {
+          localStorage.removeItem(claveHistorial);
+          return;
+        }
+        const completo = historial
+          .filter((mensaje) => mensaje.emisor !== 'bot' || mensaje.texto)
+          .slice(-MAX_HISTORIAL_GUARDADO);
+        localStorage.setItem(claveHistorial, JSON.stringify(completo));
+      } catch {
+        // Almacenamiento no disponible; el chat sigue funcionando sin guardar.
       }
-      const completo = historial.filter((mensaje) => mensaje.emisor !== 'bot' || mensaje.texto);
-      localStorage.setItem(claveHistorial, JSON.stringify(completo));
-    } catch {
-      // Almacenamiento no disponible; el chat sigue funcionando sin guardar.
-    }
+    };
+    guardarHistorialPendienteRef.current = guardar;
+    const temporizador = setTimeout(guardar, ESPERA_GUARDADO_MS);
+    return () => clearTimeout(temporizador);
   }, [historial, claveHistorial]);
+
+  // Al cerrar el chat o la pestaña no se pierde el último cambio pendiente.
+  useEffect(() => {
+    const guardarYa = () => guardarHistorialPendienteRef.current?.();
+    window.addEventListener('pagehide', guardarYa);
+    return () => {
+      window.removeEventListener('pagehide', guardarYa);
+      guardarYa();
+    };
+  }, []);
 
   // Scroll automático al final (solo si el usuario no está leyendo arriba)
   const contenedorChatRef = useRef(null);
@@ -1207,6 +1352,14 @@ export default function Chatbot({
             }));
           }
 
+          // --- RECOMENDACIÓN DE CLAUDE -------------------------------------
+          if (data.tipo === 'sugerencia_claude') {
+            actualizarUltimoBot((ultimo) => ({
+              ...ultimo,
+              sugerenciaClaude: data.enlaces || null,
+            }));
+          }
+
           // --- MÉTRICAS ------------------------------------------------------
           if (data.tipo === 'metricas') {
             logDebug('MÉTRICAS RECIBIDAS:', data.metricas);
@@ -1379,7 +1532,9 @@ export default function Chatbot({
 
     const fecha = new Date();
     const dosDigitos = (n) => String(n).padStart(2, '0');
-    const marca = `${fecha.getFullYear()}${dosDigitos(fecha.getMonth() + 1)}${dosDigitos(fecha.getDate())}-${dosDigitos(fecha.getHours())}${dosDigitos(fecha.getMinutes())}`;
+    // Nombre legible: Chat_North_Services_AI_15-12-2026_19-52.txt (día-mes-año
+    // y hora-minuto; los ":" no se permiten en nombres de archivo de Windows).
+    const marca = `${dosDigitos(fecha.getDate())}-${dosDigitos(fecha.getMonth() + 1)}-${fecha.getFullYear()}_${dosDigitos(fecha.getHours())}-${dosDigitos(fecha.getMinutes())}`;
 
     const lineas = [
       'Conversación con el Asistente Virtual IA - North Services',
@@ -1430,7 +1585,7 @@ export default function Chatbot({
     const url = URL.createObjectURL(blob);
     const enlace = document.createElement('a');
     enlace.href = url;
-    enlace.download = `chat-north-services-${marca}.txt`;
+    enlace.download = `Chat_North_Services_AI_${marca}.txt`;
     document.body.appendChild(enlace);
     enlace.click();
     document.body.removeChild(enlace);
@@ -1641,7 +1796,7 @@ export default function Chatbot({
                 {msg.texto ? (
                   esUsuario
                     ? renderizarTextoEnriquecido(msg.texto, true)
-                    : renderizarRespuestaBot(msg.texto, mensajeLeyendo === i ? palabraLeyendo : null)
+                    : <RespuestaBot texto={msg.texto} palabraGuia={mensajeLeyendo === i ? palabraLeyendo : null} />
                 ) : (
                   <span
                     style={{
@@ -1672,6 +1827,16 @@ export default function Chatbot({
                     >
                       {mensajeLeyendo === i ? <MdStop aria-hidden="true" /> : <MdVolumeUp aria-hidden="true" />}
                       <span>{mensajeLeyendo === i ? 'Detener' : 'Escuchar'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`chatbot-btn-escuchar chatbot-btn-copiar${mensajeCopiado === i ? ' is-copiado' : ''}`}
+                      onClick={() => copiarRespuesta(msg.texto, i)}
+                      title="Copiar respuesta"
+                    >
+                      {mensajeCopiado === i ? <FiCheck aria-hidden="true" /> : <FiCopy aria-hidden="true" />}
+                      <span>{mensajeCopiado === i ? 'Copiado' : 'Copiar'}</span>
                     </button>
 
                     {valorable && (
@@ -1754,6 +1919,52 @@ export default function Chatbot({
                     </button>
                   ))}
 
+              {/* Pregunta que exige un análisis que el asistente no hace
+                  (diagnóstico cruzando datos, comparar archivos, revisar
+                  imágenes o logs): se recomienda Claude, de la cuenta Team. */}
+              {!esUsuario && msg.sugerenciaClaude && (
+                <div className="chat-sugerencia-claude" role="note">
+                  <strong>Esta consulta necesita un análisis más profundo</strong>
+                  <p>
+                    Para trabajos que impliquen analizar grandes cantidades de información, interpretar
+                    datos, elaborar reportes detallados, revisar documentos técnicos o analizar imágenes,
+                    utiliza la cuenta Team de la empresa.
+                  </p>
+                  <div className="chat-sugerencia-claude__acciones">
+                    <a
+                      href={msg.sugerenciaClaude.chat}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="chat-sugerencia-claude__boton chat-sugerencia-claude__boton--principal"
+                    >
+                      <FiExternalLink aria-hidden="true" /> Abrir Claude en el navegador
+                    </a>
+                    <a
+                      href={msg.sugerenciaClaude.escritorio}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="chat-sugerencia-claude__boton"
+                    >
+                      <FiDownload aria-hidden="true" /> Descargar Claude para Windows
+                    </a>
+                  </div>
+                </div>
+              )}
+
+              <div className="chat-message-pie">
+              {esUsuario && msg.texto && (
+                <button
+                  type="button"
+                  className={`chat-editar-pregunta${mensajeCopiado === i ? ' is-copiado' : ''}`}
+                  onClick={() => copiarRespuesta(msg.texto, i)}
+                  title="Copiar pregunta"
+                  aria-live="polite"
+                >
+                  {mensajeCopiado === i ? <FiCheck aria-hidden="true" /> : <FiCopy aria-hidden="true" />}
+                  <span>{mensajeCopiado === i ? 'Copiado al portapapeles' : 'Copiar'}</span>
+                </button>
+              )}
+
               {horaMensaje && (
                 <time
                   className="chat-message-hora"
@@ -1768,6 +1979,7 @@ export default function Chatbot({
                   {duracionRespuesta ? ` · ${duracionRespuesta}` : ''}
                 </time>
               )}
+              </div>
             </div>
           );
         })}

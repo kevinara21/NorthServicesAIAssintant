@@ -284,6 +284,22 @@ function cicloPagado(pozo, fechaVencimiento, diaPago) {
   return Boolean(ultimoPago) && ultimoPago > vencimientoAnterior(fechaVencimiento, diaPago);
 }
 
+// Estado de pago "hoy" para el panel, con la MISMA regla que los correos: el
+// ciclo vigente es el próximo vencimiento (hoy incluido) y está pagado si el
+// último pago es posterior al vencimiento anterior. Así panel y recordatorios
+// no pueden discrepar.
+function estadoPagoActual(pozo, hoy = fechaLocal()) {
+  if ((Number(pozo?.monto) || 0) <= 0) return 'pagado';
+  const diaPago = normalizarDiaPago(pozo?.diaPago || pozo?.fechaPago);
+  if (!diaPago) return 'no_pagado';
+  let vencimiento = diaDePagoEnFecha(hoy, diaPago);
+  if (vencimiento < hoy) {
+    const [anio, mes] = hoy.split('-').map(Number);
+    vencimiento = diaDePagoEnFecha(new Date(Date.UTC(anio, mes, 1)).toISOString().slice(0, 10), diaPago);
+  }
+  return cicloPagado(pozo, vencimiento, diaPago) ? 'pagado' : 'no_pagado';
+}
+
 function esAdministradorRol(rol) {
   return String(rol || '').trim().toLowerCase() === 'administrador';
 }
@@ -538,9 +554,7 @@ module.exports = {
   guardarPreferencia,
   DIAS_ANTICIPACION_PERMITIDOS,
   DIAS_DESPUES_PERMITIDOS,
-  construirCorreo,
   estaInactivo,
+  estadoPagoActual,
   fechaLocal,
-  sumarDias,
-  diaDePagoEnFecha,
 };

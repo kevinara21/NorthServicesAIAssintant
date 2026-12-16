@@ -202,7 +202,7 @@ function AppContent() {
   }, [handleLogout, notificarAdvertencia]);
 
   // Temporizador de inactividad + tiempo restante de sesión (2B, 2C)
-  const { tiempoSesionTexto, mostrarModalInactividad, cuentaRegresivaTexto, progresoCierre } = useSesionSegura({
+  const { mostrarModalInactividad, cuentaRegresivaTexto, progresoCierre } = useSesionSegura({
     activo: Boolean(usuario),
     inicioSesion,
     onExpirar: handleLogout,
@@ -246,6 +246,13 @@ function AppContent() {
     };
   }, [token, usuario?.uid, notificarInfo]);
 
+  // Referencia estable: una función nueva en cada render obligaba a redibujar
+  // todo el Dashboard aunque nada hubiera cambiado.
+  const actualizarUsuario = useCallback(
+    (usuarioData) => handleLoginSuccess(usuarioData, token),
+    [handleLoginSuccess, token]
+  );
+
   if (cargando) {
     return <OilLoader label="Cargando sistema" />;
   }
@@ -274,8 +281,8 @@ function AppContent() {
             usuario={usuario}
             token={token}
             onLogout={handleLogout}
-            tiempoSesionTexto={tiempoSesionTexto}
-            onUsuarioActualizado={(usuarioData) => handleLoginSuccess(usuarioData, token)}
+            inicioSesion={inicioSesion}
+            onUsuarioActualizado={actualizarUsuario}
             notificacionesVivas={notificacionesVivas}
             onMarcarNotificacionesLeidas={marcarNotificacionesLeidas}
             onLimpiarNotificacionesVivas={limpiarNotificacionesVivas}

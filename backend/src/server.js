@@ -13,6 +13,7 @@ const { connectDB, getDB, getDatabase, cerrarConexionMongo } = require('./db/mon
 const verifyToken = require('./middleware/verifyToken');
 const { invalidarCacheUsuario } = require('./middleware/verifyToken');
 const { enviarOtpCorporativo } = require('./services/corporateEmail.service');
+const { obtenerClavesGemini } = require('./utils/gemini');
 const recordatoriosStarlink = require('./services/starlinkReminders.service');
 const { crearServicioRecordatorios } = recordatoriosStarlink;
 const inventorySync = require('./services/inventorySync.service');
@@ -183,6 +184,16 @@ const INFOBIP_WHATSAPP_LANGUAGE = process.env.INFOBIP_WHATSAPP_LANGUAGE || 'en';
 
 function normalizarTelefono(telefono) {
   return String(telefono || '').replace(/[^\d+]/g, '').replace(/(?!^)\+/g, '');
+}
+
+// Valor que comparten TODOS los registros de un listado (p. ej. todos
+// "OPERATIVO" o todos en "Rack #07"). Si es común, no se repite en cada
+// línea: se dice una vez o ya va implícito en la pregunta. null si varía.
+function valorComun(registros, obtener) {
+  const valores = new Set(registros.map((registro) => String(obtener(registro) || '').trim()));
+  if (valores.size !== 1) return null;
+  const [valor] = valores;
+  return valor || null;
 }
 
 function generarCodigoOTP() {
@@ -475,7 +486,7 @@ function mensajeEsperaOtp(reserva) {
 // ============================================================
 
 const requireAdmin = (req, res, next) => {
-  if (req.user.rol !== 'administrador') {
+  if (!ragCategorias.esAdministrador(req.user.rol)) {
     return res.status(403).json({
       ok: false,
       error:
@@ -632,10 +643,44 @@ const storageArchivos = multer.diskStorage({
   },
 });
 
+// Ejecutables y scripts no se aceptan en Archivos. La página ya los filtra en
+// el navegador, pero esa comprobación se salta llamando a la API directamente,
+// así que el servidor la repite antes de guardar nada en disco.
+const EXTENSIONES_ARCHIVO_BLOQUEADAS = new Set([
+  '.exe', '.dll', '.com', '.msi', '.msp', '.scr', '.pif', '.cpl', '.msc', '.hta', '.sys', '.drv',
+  '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.vbs', '.vbe', '.js', '.jse', '.mjs', '.cjs',
+  '.wsf', '.wsc', '.ws', '.wsh', '.sh', '.bash', '.zsh', '.py', '.pyw', '.php', '.pl', '.rb',
+  '.jar', '.class', '.war', '.ear', '.apk', '.ipa', '.app', '.deb', '.rpm', '.dmg', '.pkg',
+  '.bin', '.run', '.reg', '.inf', '.lnk', '.url', '.scf', '.iso', '.img',
+]);
+
 const uploadArchivo = multer({
   storage: storageArchivos,
   limits: { fileSize: 50 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const extension = path.extname(file.originalname || '').toLowerCase();
+    if (EXTENSIONES_ARCHIVO_BLOQUEADAS.has(extension)) {
+      const error = new Error(`No se permiten ejecutables ni scripts (${extension}).`);
+      error.code = 'ARCHIVO_BLOQUEADO';
+      return cb(error);
+    }
+    cb(null, true);
+  },
 });
+
+// Recibe el archivo de Archivos y responde con un 400 legible si se rechaza
+// (tipo bloqueado o más de 50 MB) en lugar de dejar caer el error de multer.
+function recibirArchivoColaborativo(req, res, next) {
+  uploadArchivo.single('archivo')(req, res, (error) => {
+    if (!error) return next();
+    const mensajes = {
+      ARCHIVO_BLOQUEADO: error.message,
+      LIMIT_FILE_SIZE: 'El archivo supera el máximo de 50 MB.',
+      LIMIT_UNEXPECTED_FILE: 'Adjunta un solo archivo en el campo "archivo".',
+    };
+    res.status(400).json({ ok: false, error: mensajes[error.code] || 'No se pudo recibir el archivo.' });
+  });
+}
 
 async function eliminarArchivoYCarpetasVacias(rutaArchivo, raizPermitida) {
   const raiz = path.resolve(raizPermitida);
@@ -661,16 +706,6 @@ async function eliminarArchivoYCarpetasVacias(rutaArchivo, raizPermitida) {
 // GEMINI EMBEDDING
 // ============================================================
 
-function esClaveOpenAI(clave) {
-  return /^sk-/.test(String(clave || '').trim());
-}
-
-function obtenerClavesGemini() {
-  return [process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEY_FALLBACK]
-    .filter(Boolean)
-    .filter((clave) => !esClaveOpenAI(clave));
-}
-
 // Cierre para consultas fuera de alcance. No lista temas ni revela el rol:
 // solo indica que puede ayudar con la información a la que el usuario accede.
 async function construirCierreFueraDeAlcance() {
@@ -692,7 +727,11 @@ function limpiarCacheEmbeddings(ahora) {
   }
 }
 
-async function generarEmbedding(texto) {
+// `consulta: true` es para preguntas del chat: un solo reintento corto y sin
+// esperar la pausa global que activa una subida masiva. Con los 6 reintentos
+// de la indexación, una pregunta podía quedar bloqueada ~2 minutos; así cae
+// enseguida a la búsqueda por texto.
+async function generarEmbedding(texto, { consulta = false } = {}) {
   if (!texto || !texto.trim()) {
     throw new Error(
       'No se puede generar un embedding de un texto vacío.'
@@ -707,7 +746,64 @@ async function generarEmbedding(texto) {
   const claves = obtenerClavesGemini();
   if (!claves.length) throw new Error('GEMINI_API_KEY no está configurada.');
 
+  // Un 429 (límite de peticiones) o un 5xx es pasajero: antes se descartaba el
+  // fragmento sin avisar y un manual grande quedaba indexado a medias. Ahora,
+  // si todas las claves fallan por un error pasajero, se espera y se reintenta.
+  const maxReintentos = consulta ? 1 : EMBEDDING_MAX_REINTENTOS;
   let ultimoError = null;
+  for (let reintento = 0; reintento <= maxReintentos; reintento++) {
+    if (!consulta) await esperarPausaEmbeddings();
+    const resultado = await intentarEmbeddingConClaves(texto, claves);
+    if (resultado.embedding) {
+      cacheEmbeddings.set(claveCache, { embedding: resultado.embedding, expira: Date.now() + EMBEDDING_CACHE_TTL_MS });
+      limpiarCacheEmbeddings(Date.now());
+      return resultado.embedding;
+    }
+    ultimoError = resultado.error;
+    if (!resultado.pasajero || reintento === maxReintentos) break;
+    if (consulta) {
+      await new Promise((resolver) => setTimeout(resolver, Math.min(resultado.retryAfterMs || 1000, 2000)));
+      continue;
+    }
+    const espera = Math.max(
+      resultado.retryAfterMs || 0,
+      EMBEDDING_BACKOFF_BASE_MS * 2 ** reintento + Math.floor(Math.random() * 1000)
+    );
+    // La pausa es compartida: los demás fragmentos que se procesan en paralelo
+    // también esperan, en vez de seguir chocando contra el límite.
+    activarPausaEmbeddings(espera, reintento + 1);
+  }
+
+  throw ultimoError || new Error('No fue posible generar embeddings con las claves configuradas.');
+}
+
+const EMBEDDING_MAX_REINTENTOS = Number(process.env.EMBEDDING_MAX_REINTENTOS || 6);
+const EMBEDDING_BACKOFF_BASE_MS = Number(process.env.EMBEDDING_BACKOFF_BASE_MS || 2000);
+let pausaEmbeddingsHasta = 0;
+
+function activarPausaEmbeddings(esperaMs, intento) {
+  const hasta = Date.now() + esperaMs;
+  if (hasta <= pausaEmbeddingsHasta) return;
+  pausaEmbeddingsHasta = hasta;
+  console.warn(`[GEMINI] Límite de embeddings alcanzado; pausa de ${Math.round(esperaMs / 1000)} s (reintento ${intento}/${EMBEDDING_MAX_REINTENTOS}).`);
+}
+
+async function esperarPausaEmbeddings() {
+  while (Date.now() < pausaEmbeddingsHasta) {
+    await new Promise((resolver) => setTimeout(resolver, pausaEmbeddingsHasta - Date.now()));
+  }
+}
+
+function esEstadoPasajero(status) {
+  return status === 429 || status === 408 || status >= 500;
+}
+
+// Prueba cada clave una vez. Devuelve { embedding } si alguna responde, o
+// { error, pasajero, retryAfterMs } si todas fallan.
+async function intentarEmbeddingConClaves(texto, claves) {
+  let ultimoError = null;
+  let pasajero = true;
+  let retryAfterMs = 0;
 
   for (const clave of claves) {
     const url =
@@ -737,7 +833,12 @@ async function generarEmbedding(texto) {
       if (!response.ok) {
         const errorTexto = await response.text();
         ultimoError = new Error(`Error generando embedding (${response.status}): ${errorTexto}`);
-        console.error(`[GEMINI] Clave de embedding falló con HTTP ${response.status}; probando respaldo.`);
+        if (!esEstadoPasajero(response.status)) {
+          pasajero = false;
+          console.error(`[GEMINI] Clave de embedding falló con HTTP ${response.status}; probando respaldo.`);
+        }
+        const retryAfter = Number(response.headers.get('retry-after'));
+        if (Number.isFinite(retryAfter) && retryAfter > 0) retryAfterMs = Math.max(retryAfterMs, retryAfter * 1000);
         continue;
       }
 
@@ -749,16 +850,15 @@ async function generarEmbedding(texto) {
         throw new Error('Gemini no devolvió un vector de embedding válido.');
       }
 
-      cacheEmbeddings.set(claveCache, { embedding, expira: Date.now() + EMBEDDING_CACHE_TTL_MS });
-      limpiarCacheEmbeddings(Date.now());
-      return embedding;
+      return { embedding };
     } catch (error) {
       if (error.message === 'Gemini no devolvió un vector de embedding válido.') throw error;
+      // Error de red: también es pasajero.
       ultimoError = error;
     }
   }
 
-  throw ultimoError || new Error('No fue posible generar embeddings con las claves configuradas.');
+  return { error: ultimoError, pasajero, retryAfterMs };
 }
 
 // ============================================================
@@ -827,18 +927,31 @@ async function procesarConcurrencia(
   return resultados;
 }
 
-// ============================================================
-// DORMIR
-// ============================================================
-
-function dormir(ms) {
-  return new Promise(
-    (resolve) =>
-      setTimeout(
-        resolve,
-        ms
-      )
-  );
+// Fragmentos de un documento → vectores listos para rag.indexarVectores.
+// Las cuatro subidas (recurso, nueva versión de recurso, archivo y nueva
+// versión de archivo) repetían este bloque; ahora solo cambian los campos
+// propios de cada una (`base`: ids, versión, categoría…). Devuelve solo los
+// fragmentos cuyo embedding se generó.
+async function generarVectoresFragmentos({ bloques, preparado, nombreTitulo, base }) {
+  const inicio = Date.now();
+  const resultados = await procesarConcurrencia(bloques, EMBEDDING_CONCURRENCY, async (fragmento, indice) => ({
+    ...base,
+    titulo_seccion: tituloSeccionDelFragmento(fragmento, nombreTitulo, indice, bloques.length),
+    // Rastro del parser estructurado: de qué parte del documento sale.
+    rutaTitulos: fragmento.rutaTitulos || '',
+    pagina: fragmento.pagina ?? null,
+    indiceFragmento: indice + 1,
+    totalFragmentos: bloques.length,
+    formatoContenido: preparado.formato,
+    fuenteParser: preparado.fuenteParser,
+    modeloParser: preparado.modeloParser || null,
+    contenido_texto: fragmento.texto,
+    embedding: await generarEmbedding(fragmento.texto),
+    fechaIndexacion: new Date(),
+  }));
+  const vectores = resultados.filter((resultado) => resultado && !resultado.error && Array.isArray(resultado.embedding));
+  log.info(`[RAG] Embeddings: ${vectores.length}/${bloques.length} en ${Date.now() - inicio} ms`);
+  return vectores;
 }
 
 // ============================================================
@@ -971,7 +1084,134 @@ async function generarContenidoCompat(
 // OLLAMA LOCAL (RESPALDO GRATUITO)
 // ============================================================
 
-async function generarContenidoOllama(prompt, enviarEvento) {
+// ============================================================
+// RECOMENDACIÓN DE CLAUDE PARA PREGUNTAS QUE EXIGEN ANÁLISIS
+// ============================================================
+// El asistente responde con lo que dice la documentación (RAG); no
+// diagnostica fallas cruzando datos, no compara varios archivos ni
+// interpreta lo que suba el usuario. Para eso la empresa tiene Claude
+// (suscripción Team). Cuando la pregunta va por ahí, el chat responde lo que
+// la documentación sí cubre y el frontend muestra una tarjeta con los
+// enlaces a Claude (web y escritorio).
+//
+// Dos señales, basta una:
+//   1. El modelo marca la respuesta con MARCADOR_ANALISIS (regla 14 del
+//      prompt). El marcador se quita del stream antes de llegar al usuario.
+//   2. La pregunta pide análisis de forma explícita (esConsultaAnalitica).
+//      Cubre a Ollama, que no siempre respeta el marcador.
+const MARCADOR_ANALISIS = '[[ANALISIS_COMPLEJO]]';
+const ENLACES_CLAUDE = {
+  chat: process.env.CLAUDE_CHAT_URL || 'https://claude.ai/new',
+  escritorio: process.env.CLAUDE_DESKTOP_URL || 'https://claude.ai/redirect/claude_com.v1.480bfc24-a60c-4332-ac60-9d508ea4efdc/api/desktop/win32/x64/setup/latest/redirect',
+};
+
+// Peticiones de análisis explícitas. Se mantiene estrecho a propósito:
+// "¿por qué falla la batería?" o "¿qué valor uso?" los responde el manual y
+// no deben llevar la tarjeta.
+const PATRON_CONSULTA_ANALITICA = new RegExp([
+  '\\banaliz\\w*',
+  '\\bdiagnostic\\w*',
+  '\\b(?:compar\\w*|cruz\\w*|contrast\\w*)\\s+(?:los|las|estos|estas|varios|varias|ambos|ambas|\\w+\\s+con)\\b',
+  '\\binterpret\\w*\\s+(?:este|esta|estos|estas|el|la|los|las|mi|mis)\\b',
+  '\\b(?:revisa|evalua|examina)\\w*\\s+(?:este|esta|estos|estas|mi|mis)\\s+(?:archivo|log|reporte|grafic|imagen|foto|captura|datos)',
+  '\\bcual\\s+(?:seria|podria\\s+ser|es)\\s+la\\s+causa\\b',
+  '\\b(?:causa|causas|origen)\\s+(?:raiz|probable|probables)\\b',
+  '\\bque\\s+(?:me\\s+)?recomiendas\\s+(?:hacer|para)\\b',
+  '\\b(?:arma|elabora|propon|disena)\\w*\\s+(?:un|una)\\s+(?:plan|estrategia|programa|propuesta)\\b',
+].join('|'));
+
+// El usuario trae sus propios datos para analizar: "tengo los logs de 3
+// corridas", "se apagó a las 40 horas con BThr en 21 V", "a 1200 m".
+const PATRON_DATOS_PROPIOS = new RegExp([
+  '\\b(?:tengo|tenemos|adjunto|mis|nuestros|nuestras|estos|estas)\\b[^.?!]{0,40}\\b(?:datos|logs?|archivos?|reportes?|lecturas|valores|corridas|mediciones|registros|fotos?|imagen\\w*|capturas?)\\b',
+  '\\b\\d+(?:[.,]\\d+)?\\s*(?:h|hrs?|horas|v|volt\\w*|m|mts|metros|ft|pies|psi|°c?|grados|rpm|gpm|klbs?|%)(?![\\p{L}])',
+].join('|'), 'u');
+
+// Pregunta de concepto ("qué pasa si pongo 2 baterías por debajo del
+// electrónico", "cómo se configura…") sin datos propios: la responde el
+// manual. El modelo a veces la marca como compleja por ser hipotética; en
+// ese caso no se muestra la tarjeta.
+function esConceptualSinDatosPropios(pregunta) {
+  const texto = String(pregunta || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '');
+  return inventorySync.esPreguntaDeDocumentacion(pregunta)
+    && !PATRON_DATOS_PROPIOS.test(texto);
+}
+
+function esConsultaAnalitica(pregunta) {
+  const texto = String(pregunta || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '');
+  return PATRON_CONSULTA_ANALITICA.test(texto);
+}
+
+// Envuelve enviarEvento: quita MARCADOR_ANALISIS de los eventos de texto,
+// aunque llegue partido entre dos trozos del stream, y recuerda si apareció.
+// Un texto_reset (reintento o cambio a Ollama) reinicia el estado.
+function crearFiltroMarcadorAnalisis(enviarEvento) {
+  let pendiente = '';
+  let detectado = false;
+
+  const enviar = (evento) => {
+    if (evento?.tipo === 'texto_reset') {
+      pendiente = '';
+      detectado = false;
+      return enviarEvento(evento);
+    }
+    if (evento?.tipo !== 'texto') return enviarEvento(evento);
+
+    let texto = pendiente + String(evento.texto || '');
+    pendiente = '';
+    if (texto.includes(MARCADOR_ANALISIS)) {
+      detectado = true;
+      texto = texto.split(MARCADOR_ANALISIS).join('');
+    }
+    // Se retiene la cola que podría ser el comienzo del marcador.
+    for (let largo = Math.min(MARCADOR_ANALISIS.length - 1, texto.length); largo > 0; largo -= 1) {
+      if (MARCADOR_ANALISIS.startsWith(texto.slice(-largo))) {
+        pendiente = texto.slice(-largo);
+        texto = texto.slice(0, -largo);
+        break;
+      }
+    }
+    if (texto) enviarEvento({ ...evento, texto });
+    return undefined;
+  };
+
+  const finalizar = () => {
+    if (pendiente) enviarEvento({ tipo: 'texto', texto: pendiente });
+    pendiente = '';
+    return detectado;
+  };
+
+  return { enviar, finalizar };
+}
+
+function quitarMarcadorAnalisis(texto) {
+  return String(texto || '').split(MARCADOR_ANALISIS).join('').trimEnd();
+}
+
+// True si la respuesta del modelo es solo la frase de rechazo de código
+// ("No dispongo de scripts ni código programable…"). Se compara sin tildes,
+// sin signos y solo en respuestas cortas, para no confundir una respuesta
+// real que mencione la frase de pasada.
+function esRechazoDeCodigo(texto) {
+  const normalizado = String(texto || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9 ]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return normalizado.length > 0 &&
+    normalizado.length <= 160 &&
+    normalizado.includes('no dispongo de scripts ni codigo programable');
+}
+
+async function generarContenidoOllama(prompt, enviarEvento, senal = null) {
   const modelo = process.env.OLLAMA_MODEL || 'llama3.1';
   const baseUrl = process.env.OLLAMA_BASE_URL || 'http://localhost:11434/v1';
   const numCtx = Number(process.env.OLLAMA_NUM_CTX || '8192');
@@ -989,6 +1229,9 @@ async function generarContenidoOllama(prompt, enviarEvento) {
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), tiempoLimiteMs);
+  // Si el usuario cierra el chat, se deja de generar (y de pagar tokens).
+  if (senal?.aborted) controller.abort();
+  senal?.addEventListener('abort', () => controller.abort(), { once: true });
 
   let respuesta;
   const inicio = Date.now();
@@ -1028,7 +1271,7 @@ async function generarContenidoOllama(prompt, enviarEvento) {
   }
 
   if (!respuesta.ok) {
-    const texto = await respuesta.text().catch(() => '');
+    await respuesta.text().catch(() => ''); // libera el cuerpo de la respuesta
     console.warn(`[CHAT] Ollama nativo respondió HTTP ${respuesta.status}; se intenta el endpoint compatible OpenAI.`);
     return generarContenidoCompat(prompt, enviarEvento, {
       nombre: 'Ollama',
@@ -1109,7 +1352,8 @@ async function generarContenidoOllama(prompt, enviarEvento) {
 
 async function generarContenidoGemini(
   prompt,
-  enviarEvento
+  enviarEvento,
+  senal = null
 ) {
   const clavesGemini =
     obtenerClavesGemini();
@@ -1122,13 +1366,17 @@ async function generarContenidoGemini(
 
   // Modelos válidos para generateContent. El principal puede caer
   // por cuota (429) o por no estar disponible, por eso hay respaldo.
-  // OJO: el orden importa. 3.5-flash es el principal; 3.8-flash es el
-  // respaldo recomendado por Google cuando 3.5 agota cuota o se retira.
-  const modelosGemini = [
-    String(process.env.GEMINI_CHAT_MODEL || 'gemini-3.5-flash').trim(),
+  // OJO: el orden importa. 3.6-flash es el principal. 3.1-flash-lite va
+  // segundo: con alta demanda 3.6 y 3.8 tardan 20-45 s (más que los 12 s de
+  // cada intento) y la consulta acababa en Ollama tras ~55 s; flash-lite
+  // responde en ~1 s, así que si 3.6 no llega se responde en ~13 s y no se
+  // gastan otros 12 s esperando a 3.8. Luego 3.8-flash y flash-latest.
+  const modelosGemini = [...new Set([
+    String(process.env.GEMINI_CHAT_MODEL || 'gemini-3.6-flash').trim(),
+    'gemini-3.1-flash-lite',
     'gemini-3.8-flash',
     'gemini-flash-latest'
-  ].filter(Boolean);
+  ].filter(Boolean))];
 
   // ==========================================================
   // CONFIGURACIÓN
@@ -1157,6 +1405,9 @@ async function generarContenidoGemini(
     setTimeout(() => {
       controller.abort();
     }, REQUEST_TIMEOUT);
+  // Si el usuario cierra el chat, se corta también la lectura del stream.
+  if (senal?.aborted) controller.abort();
+  senal?.addEventListener('abort', () => controller.abort(), { once: true });
 
   let respuestaGemini;
 
@@ -1657,7 +1908,7 @@ const PALABRAS_CLAVE_REPORTES = [
 ];
 
 // Interruptor global de Google Drive. El Administrador lo cambia desde
-// "Conocimiento y roles"; queda guardado en MongoDB y aplica a todos los
+// "Permisos de la IA"; queda guardado en MongoDB y aplica a todos los
 // usuarios. Si no existe el documento, Drive se considera habilitado (el
 // comportamiento anterior). Se cachea unos segundos para no consultar Mongo
 // en cada mensaje del chat.
@@ -2727,13 +2978,6 @@ app.post(
           );
         }
 
-        // ------------------------------------------------------
-        // MONGODB
-        // ------------------------------------------------------
-
-        const mongoDb =
-          getDB();
-
 // El manual del recurso se indexa SIEMPRE en la categoría de software y
 // manuales. El administrador puede configurar qué roles tienen acceso a esta
 // categoría desde el panel de permisos. Antes esta línea usaba una variable
@@ -2754,135 +2998,21 @@ await recursoRef.update({
   categoriaColeccion: categoriaIngesta.coleccion,
 });
 
-const coleccionVectores = mongoDb.collection(categoriaIngesta.coleccion);
-
-        const inicioIndexacion =
-          Date.now();
-
-        // ------------------------------------------------------
-        // EMBEDDINGS EN PARALELO
-        // ------------------------------------------------------
-
-        const resultados =
-          await procesarConcurrencia(
-            bloques,
-            EMBEDDING_CONCURRENCY,
-            async (
-              fragmento,
-              indice
-            ) => {
-              log.debug(
-                `Embedding ${indice + 1}/${bloques.length}`
-              );
-
-              const vector =
-                await generarEmbedding(
-                  fragmento.texto
-                );
-
-              return {
-                recursoId:
-                  recursoRef.id,
-
-                nombreManual:
-                  nombre,
-
-                titulo_seccion:
-                  tituloSeccionDelFragmento(fragmento, nombre, indice, bloques.length),
-
-                rutaTitulos: fragmento.rutaTitulos || '',
-                pagina: fragmento.pagina ?? null,
-                indiceFragmento: indice + 1,
-                totalFragmentos: bloques.length,
-                formatoContenido: preparadoManual.formato,
-                fuenteParser: preparadoManual.fuenteParser,
-                modeloParser: preparadoManual.modeloParser || null,
-
-                contenido_texto:
-                  fragmento.texto,
-
-                embedding:
-                  vector,
-
-                version: version || 'v1.0',
-                versionId: versionIdRecurso,
-
-                fechaIndexacion:
-                  new Date()
-              };
-            }
-          );
-
-        // ------------------------------------------------------
-        // SEPARAR RESULTADOS
-        // ------------------------------------------------------
-
-        const documentosValidos =
-          resultados.filter(
-            (resultado) =>
-              resultado &&
-              !resultado.error &&
-              Array.isArray(
-                resultado.embedding
-              )
-          );
-
-        const errores =
-          resultados.filter(
-            (resultado) =>
-              resultado &&
-              resultado.error
-          );
-
-        log.info(
-          `[RAG] Embeddings correctos: ${documentosValidos.length}`
-        );
-
-        if (errores.length) {
-          log.warn(
-            `[RAG] Embeddings con error: ${errores.length}`
-          );
+        const documentosValidos = await generarVectoresFragmentos({
+          bloques,
+          preparado: preparadoManual,
+          nombreTitulo: nombre,
+          base: {
+            recursoId: recursoRef.id,
+            nombreManual: nombre,
+            version: version || 'v1.0',
+            versionId: versionIdRecurso,
+          },
+        });
+        if (!documentosValidos.length) {
+          throw new Error('No se pudo generar ningún embedding para el PDF.');
         }
-
-        // ------------------------------------------------------
-        // INSERTAR TODOS LOS VECTORES
-        // ------------------------------------------------------
-
-        if (
-          documentosValidos.length >
-          0
-        ) {
-          if (rag.backendUnificadoActivo()) {
-            await rag.indexarVectores(documentosValidos, { categoria: categoriaIngesta });
-          } else {
-            await coleccionVectores.insertMany(
-              documentosValidos,
-              {
-                ordered: false
-              }
-            );
-            // Dual-write al RAG unificado: reutiliza los embeddings ya generados.
-            rag.indexarVectores(documentosValidos, { categoria: categoriaIngesta })
-              .catch((error) => console.error(`[RAG] No se pudo copiar a rag_documents: ${error.message}`));
-          }
-        }
-
-        const tiempoIndexacion =
-          Date.now() -
-          inicioIndexacion;
-
-        log.info(
-          `[RAG] Indexación completada en ${tiempoIndexacion} ms`
-        );
-
-        if (
-          documentosValidos.length ===
-          0
-        ) {
-          throw new Error(
-            'No se pudo generar ningún embedding para el PDF.'
-          );
-        }
+        await rag.indexarVectores(documentosValidos, { categoria: categoriaIngesta });
       }
 
       // ========================================================
@@ -2954,7 +3084,7 @@ function puedeGestionarRecurso(user, recurso) {
 
 app.get('/api/recursos', verifyToken, async (req, res) => {
   try {
-    if (req.user.estado !== 'activo') return res.status(403).json({ ok: false, error: 'Cuenta pendiente de aprobación.' });
+    if (!usuarioActivo(req, res)) return;
 
     // Verificar si el usuario tiene acceso al módulo software_y_manuales
     const tieneAccesoRecursos = await ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales');
@@ -2973,7 +3103,7 @@ app.get('/api/recursos', verifyToken, async (req, res) => {
 
 async function descargarRecursoUnificado(req, res) {
   try {
-    if (req.user.estado !== 'activo') return res.status(403).json({ ok: false, error: 'Cuenta pendiente de aprobación.' });
+    if (!usuarioActivo(req, res)) return;
     const documento = await db.collection('recursos').doc(req.params.id).get();
     if (!documento.exists || documento.data().activo !== true) return res.status(404).json({ ok: false, error: 'Recurso no encontrado.' });
 
@@ -3058,15 +3188,7 @@ app.delete('/api/admin/recursos/:id', verifyToken, requireModuloRag('software_y_
     // Los recursos se indexan en la categoría de software y manuales. Se lee
     // del documento, no del código, para que el borrado siga funcionando
     // aunque esa categoría se renombre.
-    const { categoria: categoriaRecurso } = await coleccionesDeCategoria(recurso);
-    const coleccionRecurso = categoriaRecurso
-      ? categoriaRecurso.coleccion
-      : (await ragCategorias.obtenerCategoria('software_y_manuales'))?.coleccion;
-    if (rag.backendUnificadoActivo()) {
-      await rag.eliminarPorRecurso(req.params.id);
-    } else if (coleccionRecurso) {
-      await getDB().collection(coleccionRecurso).deleteMany({ recursoId: req.params.id });
-    }
+    await rag.eliminarPorRecurso(req.params.id);
     const raiz = path.resolve(__dirname, '../storage');
     for (const archivo of [recurso.software, recurso.manual]) {
       if (!archivo?.rutaLocal) continue;
@@ -3107,7 +3229,7 @@ function recursoConVersionActiva(recurso, recursoId) {
 
 app.get('/api/recursos/:id/versiones', verifyToken, async (req, res) => {
   try {
-    if (req.user.estado !== 'activo') return res.status(403).json({ ok: false, error: 'Cuenta pendiente de aprobación.' });
+    if (!usuarioActivo(req, res)) return;
     const tieneAcceso = await ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales');
     if (!tieneAcceso) return res.status(403).json({ ok: false, error: 'No tienes permiso para ver este recurso.' });
     const doc = await db.collection('recursos').doc(req.params.id).get();
@@ -3171,40 +3293,19 @@ app.post('/api/recursos/:id/versiones', verifyToken, requireModuloRag('software_
       if (!bloques.length) throw new Error('El PDF no contiene suficiente texto para indexarlo.');
 
       const categoriaIngesta = await ragCategorias.obtenerOCrearCategoriaRecursos(req.user?.uid);
-      const mongoDb = getDB();
-      const coleccionVectores = mongoDb.collection(categoriaIngesta.coleccion);
-      const resultados = await procesarConcurrencia(bloques, EMBEDDING_CONCURRENCY, async (fragmento, indice) => ({
-        recursoId: req.params.id,
-        nombreManual: recurso.nombre,
-        titulo_seccion: tituloSeccionDelFragmento(fragmento, recurso.nombre, indice, bloques.length),
-        rutaTitulos: fragmento.rutaTitulos || '',
-        pagina: fragmento.pagina ?? null,
-        indiceFragmento: indice + 1,
-        totalFragmentos: bloques.length,
-        formatoContenido: preparadoManual.formato,
-        fuenteParser: preparadoManual.fuenteParser,
-        modeloParser: preparadoManual.modeloParser || null,
-        contenido_texto: fragmento.texto,
-        embedding: await generarEmbedding(fragmento.texto),
-        version: versionEtiqueta,
-        versionId,
-        fechaIndexacion: new Date(),
-      }));
-      const documentosValidos = resultados.filter((r) => r && !r.error && Array.isArray(r.embedding));
+      const documentosValidos = await generarVectoresFragmentos({
+        bloques,
+        preparado: preparadoManual,
+        nombreTitulo: recurso.nombre,
+        base: { recursoId: req.params.id, nombreManual: recurso.nombre, version: versionEtiqueta, versionId },
+      });
       if (!documentosValidos.length) throw new Error('No se pudo generar ningún embedding para el PDF.');
-      if (rag.backendUnificadoActivo()) {
-        await rag.indexarVectores(documentosValidos, { categoria: categoriaIngesta });
-        await rag.activarVersionRecurso(req.params.id, versionEtiqueta);
-      } else {
-        await coleccionVectores.insertMany(documentosValidos, { ordered: false });
-        rag.indexarVectores(documentosValidos, { categoria: categoriaIngesta })
-          .then(() => rag.activarVersionRecurso(req.params.id, versionEtiqueta))
-          .catch((error) => console.error(`[RAG] No se pudo copiar a rag_documents: ${error.message}`));
-      }
+      await rag.indexarVectores(documentosValidos, { categoria: categoriaIngesta });
+      await rag.activarVersionRecurso(req.params.id, versionEtiqueta);
       await referencia.update({ categoriaId: categoriaIngesta.id, categoriaNombre: categoriaIngesta.nombre, categoriaColeccion: categoriaIngesta.coleccion });
     } else {
       // No hay manual nuevo: desactivar vectores de versiones anteriores del recurso para que la IA no mezcle.
-      if (rag.backendUnificadoActivo()) await rag.desactivarObsoletosPorRecurso(req.params.id, '__ninguna__');
+      await rag.desactivarObsoletosPorRecurso(req.params.id, '__ninguna__');
     }
 
     const nuevaVersion = {
@@ -3271,9 +3372,7 @@ app.put('/api/recursos/:id/versiones/:versionId/activar', verifyToken, requireMo
       actualizadoEn: new Date(),
     });
 
-    if (rag.backendUnificadoActivo()) {
-      await rag.activarVersionRecurso(req.params.id, objetivo.version);
-    }
+    await rag.activarVersionRecurso(req.params.id, objetivo.version);
 
     emitirEventoSistema({
       tipo: 'recurso_version_activada',
@@ -3308,14 +3407,7 @@ app.delete('/api/recursos/:id/versiones/:versionId', verifyToken, requireModuloR
       await eliminarArchivoYCarpetasVacias(rutaArchivo, raiz).catch(() => {});
     }
 
-    if (rag.backendUnificadoActivo()) {
-      await rag.eliminarPorRecursoVersion(req.params.id, objetivo.version);
-    } else {
-      const { categoria } = await coleccionesDeCategoria(recurso);
-      const coleccionRecurso = categoria?.coleccion || (await ragCategorias.obtenerCategoria('software_y_manuales'))?.coleccion;
-      if (coleccionRecurso) await getDB().collection(coleccionRecurso).deleteMany({ recursoId: req.params.id, version: objetivo.version }).catch(() => {});
-      rag.eliminarPorRecursoVersion(req.params.id, objetivo.version).catch(() => {});
-    }
+    await rag.eliminarPorRecursoVersion(req.params.id, objetivo.version);
 
     const restantes = versiones.filter((v) => v.id !== objetivo.id);
     let nuevaActiva = activa && activa.id !== objetivo.id ? activa : restantes[restantes.length - 1];
@@ -3331,9 +3423,7 @@ app.delete('/api/recursos/:id/versiones/:versionId', verifyToken, requireModuloR
       actualizadoEn: new Date(),
     });
 
-    if (rag.backendUnificadoActivo()) {
-      await rag.activarVersionRecurso(req.params.id, nuevaActiva.version);
-    }
+    await rag.activarVersionRecurso(req.params.id, nuevaActiva.version);
 
     emitirEventoSistema({
       tipo: 'recurso_version_eliminada',
@@ -3346,372 +3436,6 @@ app.delete('/api/recursos/:id/versiones/:versionId', verifyToken, requireModuloR
     res.json({ ok: true, mensaje: `Versión ${objetivo.version} eliminada correctamente.` });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
-  }
-});
-
-// ============================================================
-// SOFTWARE LEGADO
-// ============================================================
-
-app.get(
-  '/api/software',
-  verifyToken,
-  async (req, res) => {
-    try {
-      if (
-        req.user.estado !==
-        'activo'
-      ) {
-        return res.status(403).json({
-          ok: false,
-          error:
-            'El administrador aún no ha habilitado su cuenta para el sistema.'
-        });
-      }
-
-      if (!(await ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales'))) {
-        return res.json({ ok: true, catalogo: [] });
-      }
-
-      const snapshot =
-        await db
-          .collection(
-            'software'
-          )
-          .where(
-            'activo',
-            '==',
-            true
-          )
-          .get();
-
-      const catalogo =
-        [];
-
-      snapshot.forEach(
-        (doc) => {
-          const item =
-            doc.data();
-
-          catalogo.push({
-            id:
-              doc.id,
-
-            nombre:
-              item.nombre,
-
-            descripcion:
-              item.descripcion,
-
-            version:
-              item.version,
-
-            fechaPublicacion:
-              item.fechaPublicacion
-          });
-        }
-      );
-
-      res.json({
-        ok: true,
-        catalogo
-      });
-    } catch (error) {
-      res.status(500).json({
-        ok: false,
-        error:
-          error.message
-      });
-    }
-  }
-);
-
-// ============================================================
-// DESCARGAR SOFTWARE
-// ============================================================
-
-app.get(
-  '/api/software/:id/download',
-  verifyToken,
-  auditoria.auditarDescarga('software'),
-  async (req, res) => {
-    try {
-      const {
-        id
-      } = req.params;
-
-      if (
-        req.user.estado !==
-        'activo'
-      ) {
-        return res.status(403).json({
-          ok: false,
-          error:
-            'Cuenta pendiente de aprobación.'
-        });
-      }
-
-      if (!(await ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales'))) {
-        return res.status(403).json({ ok: false, error: 'No tienes permiso para descargar software y manuales.' });
-      }
-
-      const doc =
-        await db
-          .collection(
-            'software'
-          )
-          .doc(id)
-          .get();
-
-      if (
-        !doc.exists
-      ) {
-        return res.status(404).json({
-          ok: false,
-          error:
-            'Software no encontrado'
-        });
-      }
-
-      const item =
-        doc.data();
-
-      const absolutePath =
-        path.join(
-          __dirname,
-          '..',
-          item.rutaLocal
-        );
-
-      if (
-        !fs.existsSync(
-          absolutePath
-        )
-      ) {
-        return res.status(404).json({
-          ok: false,
-          error:
-            'El archivo no existe en el servidor'
-        });
-      }
-
-      res.download(
-        absolutePath,
-        item.nombreArchivo
-      );
-    } catch (error) {
-      res.status(500).json({
-        ok: false,
-        error:
-          error.message
-      });
-    }
-  }
-);
-
-// ============================================================
-// MANUALES
-// ============================================================
-
-app.get(
-  '/api/manuales',
-  verifyToken,
-  async (req, res) => {
-    try {
-      if (
-        req.user.estado !==
-        'activo'
-      ) {
-        return res.status(403).json({
-          ok: false,
-          error:
-            'El administrador aún no ha habilitado su cuenta para el sistema.'
-        });
-      }
-
-      if (!(await ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales'))) {
-        return res.json({ ok: true, catalogo: [] });
-      }
-
-      const snapshot =
-        await db
-          .collection(
-            'manuales'
-          )
-          .where(
-            'activo',
-            '==',
-            true
-          )
-          .get();
-
-      const catalogo =
-        [];
-
-      snapshot.forEach(
-        (doc) => {
-          const item =
-            doc.data();
-
-          catalogo.push({
-            id:
-              doc.id,
-
-            nombre:
-              item.nombre,
-
-            descripcion:
-              item.descripcion,
-
-            version:
-              item.version
-          });
-        }
-      );
-
-      res.json({
-        ok: true,
-        catalogo
-      });
-    } catch (error) {
-      res.status(500).json({
-        ok: false,
-        error:
-          error.message
-      });
-    }
-  }
-);
-
-// ============================================================
-// DESCARGAR MANUAL
-// ============================================================
-
-app.get(
-  '/api/manuales/:id/download',
-  verifyToken,
-  auditoria.auditarDescarga('manual'),
-  async (req, res) => {
-    try {
-      const {
-        id
-      } = req.params;
-
-      if (
-        req.user.estado !==
-        'activo'
-      ) {
-        return res.status(403).json({
-          ok: false,
-          error:
-            'Cuenta pendiente de aprobación.'
-        });
-      }
-
-      if (!(await ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales'))) {
-        return res.status(403).json({ ok: false, error: 'No tienes permiso para descargar software y manuales.' });
-      }
-
-      const doc =
-        await db
-          .collection(
-            'manuales'
-          )
-          .doc(id)
-          .get();
-
-      if (
-        !doc.exists
-      ) {
-        return res.status(404).json({
-          ok: false,
-          error:
-            'Manual no encontrado'
-        });
-      }
-
-      const item =
-        doc.data();
-
-      const absolutePath =
-        path.join(
-          __dirname,
-          '..',
-          item.rutaLocal
-        );
-
-      if (
-        !fs.existsSync(
-          absolutePath
-        )
-      ) {
-        return res.status(404).json({
-          ok: false,
-          error:
-            'El archivo PDF no existe en el servidor'
-        });
-      }
-
-      res.download(
-        absolutePath,
-        item.nombreArchivo
-      );
-    } catch (error) {
-      res.status(500).json({
-        ok: false,
-        error:
-          error.message
-      });
-    }
-  }
-);
-
-// ============================================================
-// ELIMINACIÓN DE RECURSOS ADMINISTRATIVOS
-// ============================================================
-
-async function eliminarRecursoAdministrativo(coleccion, id, { eliminarVectores = false } = {}) {
-  const referencia = db.collection(coleccion).doc(id);
-  const documento = await referencia.get();
-  if (!documento.exists) {
-    const error = new Error('Recurso no encontrado.');
-    error.status = 404;
-    throw error;
-  }
-  const item = documento.data();
-  // El recurso guarda en qué colección quedó indexado; si no lo guardó
-  // (recursos antiguos) se usa la categoría general.
-  const coleccionVectoresRecurso =
-    item?.categoriaColeccion ||
-    (await ragCategorias.obtenerCategoria(item?.categoriaId || ragCategorias.CATEGORIA_POR_DEFECTO))?.coleccion;
-  if (eliminarVectores) {
-    if (rag.backendUnificadoActivo()) {
-      await rag.eliminarPorManual(id);
-    } else if (coleccionVectoresRecurso) {
-      await getDB().collection(coleccionVectoresRecurso).deleteMany({ manualId: id });
-    }
-  }
-  const raiz = path.resolve(__dirname, '../storage');
-  const rutaArchivo = path.resolve(__dirname, '..', item.rutaLocal || '');
-  await eliminarArchivoYCarpetasVacias(rutaArchivo, raiz);
-  await referencia.delete();
-}
-
-app.delete('/api/admin/software/:id', verifyToken, requireAdmin, async (req, res) => {
-  try {
-    await eliminarRecursoAdministrativo('software', req.params.id);
-    res.json({ ok: true, mensaje: 'Software eliminado correctamente.' });
-  } catch (error) {
-    res.status(error.status || 500).json({ ok: false, error: error.message });
-  }
-});
-
-app.delete('/api/admin/manuales/:id', verifyToken, requireAdmin, async (req, res) => {
-  try {
-    await eliminarRecursoAdministrativo('manuales', req.params.id, { eliminarVectores: true });
-    res.json({ ok: true, mensaje: 'Manual eliminado correctamente.' });
-  } catch (error) {
-    res.status(error.status || 500).json({ ok: false, error: error.message });
   }
 });
 
@@ -3799,7 +3523,7 @@ function usuarioActivo(req, res) {
 app.post('/api/archivos', verifyToken, (req, res, next) => {
   if (!usuarioActivo(req, res)) return;
   next();
-}, uploadArchivo.single('archivo'), async (req, res) => {
+}, recibirArchivoColaborativo, async (req, res) => {
   let referencia = null;
   try {
     if (!req.file) return res.status(400).json({ ok: false, error: 'Debes seleccionar un archivo.' });
@@ -3859,41 +3583,35 @@ app.post('/api/archivos', verifyToken, (req, res, next) => {
       return res.status(201).json({ ok: true, archivo: { id: referencia.id }, mensaje: 'Archivo guardado. Este formato no contiene texto que pueda indexarse automáticamente.' });
     }
 
-    const resultados = await procesarConcurrencia(bloques, EMBEDDING_CONCURRENCY, async (fragmento, indice) => ({
-      archivoId: referencia.id,
-      versionArchivo: versionArchivoActual,
-      versionId: versionArchivoActual,
-      nombreArchivo: req.file.originalname,
-      nombreManual: String(req.body.nombre || path.parse(req.file.originalname).name).trim(),
-      titulo_seccion: tituloSeccionDelFragmento(fragmento, req.file.originalname, indice, bloques.length),
-      // Rastro del parser estructurado: sin esto no se puede saber si un
-      // fragmento salió de Markdown o de pdf2json ni en qué parte va.
-      rutaTitulos: fragmento.rutaTitulos || '',
-      pagina: fragmento.pagina ?? null,
-      indiceFragmento: indice + 1,
-      totalFragmentos: bloques.length,
-      formatoContenido: preparado.formato,
-      fuenteParser: preparado.fuenteParser,
-      modeloParser: preparado.modeloParser || null,
-      contenido_texto: fragmento.texto,
-      embedding: await generarEmbedding(fragmento.texto),
-      // La categoría se graba en cada vector para poder auditar y aislar
-      // el origen del embedding.
-      categoriaId: categoria.id,
-      categoriaNombre: categoria.nombre,
-      fechaIndexacion: new Date(),
-    }));
-    const vectores = resultados.filter((resultado) => resultado && !resultado.error && Array.isArray(resultado.embedding));
+    const vectores = await generarVectoresFragmentos({
+      bloques,
+      preparado,
+      nombreTitulo: req.file.originalname,
+      base: {
+        archivoId: referencia.id,
+        versionArchivo: versionArchivoActual,
+        versionId: versionArchivoActual,
+        nombreArchivo: req.file.originalname,
+        nombreManual: String(req.body.nombre || path.parse(req.file.originalname).name).trim(),
+        // La categoría se graba en cada vector para auditar y aislar su origen.
+        categoriaId: categoria.id,
+        categoriaNombre: categoria.nombre,
+      },
+    });
     if (!vectores.length) throw new Error('No se pudo generar embeddings para el contenido del archivo.');
-    // Los embeddings van a la colección vectorial de la categoría elegida.
-    if (rag.backendUnificadoActivo()) {
-      await rag.indexarVectores(vectores, { categoria });
-    } else {
-      await getDB().collection(categoria.coleccion).insertMany(vectores, { ordered: false });
-      rag.indexarVectores(vectores, { categoria })
-        .catch((error) => console.error(`[RAG] No se pudo copiar a rag_documents: ${error.message}`));
+    // Los embeddings van a rag_documents, etiquetados con la categoría elegida.
+    await rag.indexarVectores(vectores, { categoria });
+    const fragmentosFallidos = bloques.length - vectores.length;
+    if (fragmentosFallidos > 0) {
+      console.warn(`[INGESTA] "${req.file.originalname}": ${fragmentosFallidos} de ${bloques.length} fragmentos no se pudieron indexar.`);
     }
-    await referencia.update({ estadoIndexacion: 'completada', fragmentosIndexados: vectores.length, actualizadoEn: new Date() });
+    await referencia.update({
+      estadoIndexacion: 'completada',
+      fragmentosIndexados: vectores.length,
+      totalFragmentos: bloques.length,
+      fragmentosFallidos,
+      actualizadoEn: new Date(),
+    });
     emitirEventoSistema({
       tipo: 'archivo_subido',
       mensaje: `Se subió el archivo "${String(req.body.nombre || path.parse(req.file.originalname).name).trim()}". Actualiza la página para ver los cambios.`,
@@ -3904,7 +3622,9 @@ app.post('/api/archivos', verifyToken, (req, res, next) => {
     res.status(201).json({
       ok: true,
       archivo: { id: referencia.id, categoriaId: categoria.id, categoriaNombre: categoria.nombre },
-      mensaje: `Archivo guardado e indexado correctamente en "${categoria.nombre}" para el asistente IA.`,
+      mensaje: fragmentosFallidos > 0
+        ? `Archivo guardado en "${categoria.nombre}", pero ${fragmentosFallidos} de ${bloques.length} fragmentos no se pudieron indexar. Vuelve a subirlo para completarlo.`
+        : `Archivo guardado e indexado correctamente en "${categoria.nombre}" para el asistente IA.`,
     });
   } catch (error) {
     console.error('Error al cargar archivo colaborativo:', error);
@@ -3941,15 +3661,13 @@ app.post(
   '/api/archivos/:id/actualizar',
   verifyToken,
   cargarArchivoParaActualizar,
-  uploadArchivo.single('archivo'),
+  recibirArchivoColaborativo,
   async (req, res) => {
     const referencia = db.collection('archivos').doc(req.params.id);
     let lockAdquirido = false;
     let vectoresNuevosInsertados = false;
     let vectoresAnteriores = [];
-    let coleccionVectores = null;
     let archivoAnterior = null;
-    const usaRagUnificado = rag.backendUnificadoActivo();
     const versionNueva = crypto.randomUUID();
 
     const limpiarArchivoNuevo = async () => {
@@ -4014,12 +3732,9 @@ app.post(
       const documentoActual = await referencia.get();
       if (!documentoActual.exists) throw new Error('El archivo dejó de existir durante la actualización.');
       archivoAnterior = documentoActual.data();
-      const { categoria, activa, error: errorCategoria } = await coleccionesDeCategoria(archivoAnterior);
+      const { categoria, error: errorCategoria } = await categoriaDelArchivo(archivoAnterior);
       if (errorCategoria || !categoria?.activa) {
         throw new Error(errorCategoria || 'La categoría del archivo está inactiva.');
-      }
-      if (!usaRagUnificado) {
-        coleccionVectores = getDB().collection(activa);
       }
 
       const nombreArchivo = req.file.originalname;
@@ -4030,57 +3745,31 @@ app.post(
         extension: extensionNueva,
       });
       const bloques = prepararFragmentos(preparado);
-      const resultados = await procesarConcurrencia(
+      const vectoresNuevos = await generarVectoresFragmentos({
         bloques,
-        EMBEDDING_CONCURRENCY,
-        async (fragmento, indice) => ({
+        preparado,
+        nombreTitulo: nombreArchivo,
+        base: {
           archivoId: req.params.id,
           versionArchivo: versionNueva,
+          versionId: versionNueva,
           nombreArchivo,
           nombreManual: nombre,
-          titulo_seccion: tituloSeccionDelFragmento(fragmento, nombreArchivo, indice, bloques.length),
-          rutaTitulos: fragmento.rutaTitulos || '',
-          pagina: fragmento.pagina ?? null,
-          indiceFragmento: indice + 1,
-          totalFragmentos: bloques.length,
-          formatoContenido: preparado.formato,
-          fuenteParser: preparado.fuenteParser,
-          modeloParser: preparado.modeloParser || null,
-          contenido_texto: fragmento.texto,
-          embedding: await generarEmbedding(fragmento.texto),
           categoriaId: categoria.id,
           categoriaNombre: categoria.nombre,
-          fechaIndexacion: new Date(),
-        })
-      );
-      const vectoresNuevos = resultados.filter((resultado) => resultado && !resultado.error
-        && Array.isArray(resultado.embedding));
+        },
+      });
       if (bloques.length && !vectoresNuevos.length) {
         throw new Error('No se pudo generar embeddings para el nuevo documento.');
       }
 
-      if (usaRagUnificado) {
-        vectoresAnteriores = await rag.obtenerPorArchivo(req.params.id);
-        if (vectoresNuevos.length) {
-          vectoresNuevosInsertados = true;
-          await rag.indexarVectores(vectoresNuevos, { categoria });
-          await rag.desactivarObsoletosPorArchivo(req.params.id, versionNueva);
-        } else {
-          await rag.desactivarPorArchivo(req.params.id);
-        }
+      vectoresAnteriores = await rag.obtenerPorArchivo(req.params.id);
+      if (vectoresNuevos.length) {
+        vectoresNuevosInsertados = true;
+        await rag.indexarVectores(vectoresNuevos, { categoria });
+        await rag.desactivarObsoletosPorArchivo(req.params.id, versionNueva);
       } else {
-        vectoresAnteriores = await coleccionVectores.find({ archivoId: req.params.id }).toArray();
-        if (vectoresNuevos.length) {
-          vectoresNuevosInsertados = true;
-          await rag.desactivarPorArchivo(req.params.id).catch(() => {});
-          await coleccionVectores.insertMany(vectoresNuevos, { ordered: false });
-          rag.indexarVectores(vectoresNuevos, { categoria })
-            .catch((error) => console.error(`[RAG] No se pudo actualizar rag_documents: ${error.message}`));
-        }
-        await coleccionVectores.deleteMany({
-          archivoId: req.params.id,
-          versionArchivo: { $ne: versionNueva },
-        });
+        await rag.desactivarPorArchivo(req.params.id);
       }
 
       const rutaLocal = path.relative(path.join(__dirname, '..'), req.file.path);
@@ -4162,28 +3851,18 @@ app.post(
           : 'Documento reemplazado. El formato no contiene texto que pueda indexarse automáticamente.',
       });
     } catch (error) {
-      if (coleccionVectores && vectoresNuevosInsertados) {
+      // Si el reemplazo falla a mitad de camino, se retiran los vectores nuevos
+      // y se devuelven los anteriores tal como estaban (incluido su `activo`).
+      if (vectoresNuevosInsertados) {
         try {
-          await coleccionVectores.deleteMany({
-            archivoId: req.params.id,
-            versionArchivo: versionNueva,
-          });
+          await rag.eliminarPorArchivoVersion(req.params.id, versionNueva);
         } catch (errorLimpieza) {
           console.error(`[ARCHIVOS] No se pudieron retirar los nuevos vectores tras un fallo (${req.params.id}):`, errorLimpieza.message);
         }
       }
-      if (coleccionVectores && vectoresAnteriores.length) {
+      if (vectoresAnteriores.length) {
         try {
-          await coleccionVectores.bulkWrite(
-            vectoresAnteriores.map((vector) => ({
-              replaceOne: {
-                filter: { _id: vector._id },
-                replacement: vector,
-                upsert: true,
-              },
-            })),
-            { ordered: false }
-          );
+          await rag.restaurarVectores(vectoresAnteriores);
         } catch (errorRestauracion) {
           console.error(`[ARCHIVOS] No se pudieron restaurar todos los vectores anteriores (${req.params.id}):`, errorRestauracion.message);
         }
@@ -4322,30 +4001,18 @@ function nombreUsuarioActual(user) {
 }
 
 function puedeGestionarArchivo(user, item) {
-  return user.rol === 'administrador' || item.propietarioUid === user.uid;
+  return ragCategorias.esAdministrador(user.rol) || item.propietarioUid === user.uid;
 }
 
-// Devuelve el par de colecciones (activa + papelera) de una categoría.
-// Si el documento no tiene categoría registrada se usa la general,
-// que es la que usa el sistema desde su inicio. El nombre de la colección
-// se lee siempre de la categoría guardada en MongoDB; nunca se escribe
-// aquí para no tener que modificar el código al agregar una fuente.
-async function coleccionesDeCategoria(item) {
+// Devuelve la categoría de un archivo. Si el documento no tiene categoría
+// registrada se usa la general, que es la que usa el sistema desde su inicio.
+async function categoriaDelArchivo(item) {
   const id = item?.categoriaId || ragCategorias.CATEGORIA_POR_DEFECTO;
   const categoria = await ragCategorias.obtenerCategoria(id);
   if (!categoria) {
-    return {
-      categoria: null,
-      activa: null,
-      papelera: null,
-      error: `La categoría "${id}" no existe o ya no está disponible.`,
-    };
+    return { categoria: null, error: `La categoría "${id}" no existe o ya no está disponible.` };
   }
-  return {
-    categoria,
-    activa: categoria.coleccion,
-    papelera: categoria.coleccionPapelera,
-  };
+  return { categoria };
 }
 
 async function moverArchivoAPapelera(id, user) {
@@ -4361,28 +4028,10 @@ async function moverArchivoAPapelera(id, user) {
   if (actualizacionVigente) return { id, ok: false, error: 'El archivo se está actualizando. Inténtalo de nuevo en unos minutos.' };
   if (!puedeGestionarArchivo(user, item)) return { id, ok: false, error: 'Solo puedes eliminar archivos que tú subiste.' };
 
-  // En el RAG unificado hay una sola colección: la papelera es lógica
-  // (`activo: false`). En el modo heredado los vectores se mueven al par de
-  // colecciones de su categoría para no mezclar fuentes distintas.
+  // Los vectores pasan de rag_documents a rag_documents_trash: así el
+  // contenido borrado deja de estar en la colección que consulta la IA.
   try {
-    if (rag.backendUnificadoActivo()) {
-      await rag.moverArchivoAPapelera(id);
-    } else {
-      const { activa, papelera, error } = await coleccionesDeCategoria(item);
-      if (error) return { id, ok: false, error };
-
-      const mongoDb = getDB();
-      const vectores = await mongoDb.collection(activa).find({ archivoId: id }).toArray();
-
-      if (vectores.length > 0) {
-        // Insertar en la papelera de esa categoría
-        await mongoDb.collection(papelera).insertMany(vectores, { ordered: false });
-        // Eliminar de la colección activa
-        await mongoDb.collection(activa).deleteMany({ archivoId: id });
-        console.log(`[PAPELERA] Migrados ${vectores.length} vectores del archivo ${id} de "${activa}" a "${papelera}"`);
-      }
-      await ragCategorias.eliminarPapeleraVacia(papelera);
-    }
+    await rag.moverArchivoAPapelera(id);
   } catch (falloMigracion) {
     // Si los vectores no salen del buscador, el contenido seguiría
     // respondiendo en el chat. No se marca el archivo como eliminado para no
@@ -4427,24 +4076,7 @@ async function restaurarArchivoDePapelera(id) {
   }
 
   try {
-    if (rag.backendUnificadoActivo()) {
-      await rag.restaurarArchivoDesdePapelera(id);
-    } else {
-      const { activa, papelera, error } = await coleccionesDeCategoria(item);
-      if (error) return { id, ok: false, error };
-
-      const mongoDb = getDB();
-      const vectoresPapelera = await mongoDb.collection(papelera).find({ archivoId: id }).toArray();
-
-      if (vectoresPapelera.length > 0) {
-        // Insertar de vuelta en la colección activa de su categoría
-        await mongoDb.collection(activa).insertMany(vectoresPapelera, { ordered: false });
-        // Eliminar de la papelera de esa categoría
-        await mongoDb.collection(papelera).deleteMany({ archivoId: id });
-        console.log(`[PAPELERA] Restaurados ${vectoresPapelera.length} vectores del archivo ${id} de "${papelera}" a "${activa}"`);
-      }
-      await ragCategorias.eliminarPapeleraVacia(papelera);
-    }
+    await rag.restaurarArchivoDesdePapelera(id);
   } catch (falloRestauracion) {
     console.error(`[PAPELERA] Error al restaurar vectores del archivo ${id}:`, falloRestauracion.message);
     return {
@@ -4466,23 +4098,7 @@ async function restaurarArchivoDePapelera(id) {
 
 async function eliminarArchivoPermanentemente(id, data) {
   try {
-    if (rag.backendUnificadoActivo()) {
-      await rag.eliminarArchivoPermanente(id);
-    } else {
-      // Se purga en la colección activa y en la de papelera de la categoría,
-      // porque el documento pudo estar en cualquiera de las dos.
-      const { activa, papelera, error } = await coleccionesDeCategoria(data);
-      if (error) return { id, ok: false, error };
-      const mongoDb = getDB();
-      for (const coleccion of new Set([activa, papelera])) {
-        try {
-          await mongoDb.collection(coleccion).deleteMany({ archivoId: id });
-        } catch (error) {
-          console.error(`[PAPELERA] No se pudieron eliminar vectores de ${id} en ${coleccion}:`, error.message);
-        }
-      }
-      await ragCategorias.eliminarPapeleraVacia(papelera);
-    }
+    await rag.eliminarArchivoPermanente(id);
   } catch (error) {
     console.error(`[PAPELERA] No se pudieron eliminar los vectores de ${id}:`, error.message);
     return {
@@ -4522,17 +4138,6 @@ async function purgarPapeleraExpirada() {
   if (purgados) console.log(`[PAPELERA] Se eliminaron ${purgados} archivo(s) con más de ${DIAS_RETENCION_PAPELERA} días.`);
   return purgados;
 }
-
-app.delete('/api/archivos/:id', verifyToken, async (req, res) => {
-  try {
-    if (!usuarioActivo(req, res)) return;
-    const resultado = await moverArchivoAPapelera(req.params.id, req.user);
-    if (!resultado.ok) return res.status(resultado.error === 'Archivo no encontrado.' ? 404 : 403).json({ ok: false, error: resultado.error });
-    res.json({ ok: true, mensaje: 'Archivo movido a la papelera. El contenido ya no está disponible para la IA.' });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
 
 function normalizarVersionesArchivo(item, archivoId) {
   if (Array.isArray(item.versiones) && item.versiones.length) return item.versiones;
@@ -4600,17 +4205,7 @@ app.put('/api/archivos/:id/versiones/:versionId/activar', verifyToken, async (re
       actualizadoPorNombre: nombreUsuarioActual(req.user),
     });
 
-    if (rag.backendUnificadoActivo()) {
-      await rag.activarVersionArchivo(req.params.id, objetivo.id);
-    } else {
-      const { categoria, activa } = await coleccionesDeCategoria(item);
-      if (categoria && activa) {
-        const coleccionVectores = getDB().collection(activa);
-        await coleccionVectores.updateMany({ archivoId: req.params.id, versionArchivo: objetivo.id }, { $set: { activo: true } }).catch(() => {});
-        await coleccionVectores.updateMany({ archivoId: req.params.id, versionArchivo: { $ne: objetivo.id } }, { $set: { activo: false } }).catch(() => {});
-      }
-      rag.activarVersionArchivo(req.params.id, objetivo.id).catch(() => {});
-    }
+    await rag.activarVersionArchivo(req.params.id, objetivo.id);
 
     emitirEventoSistema({
       tipo: 'archivo_version_activada',
@@ -4646,15 +4241,7 @@ app.delete('/api/archivos/:id/versiones/:versionId', verifyToken, async (req, re
       await eliminarArchivoYCarpetasVacias(rutaArchivo, raizArchivos).catch(() => {});
     }
 
-    if (rag.backendUnificadoActivo()) {
-      await rag.eliminarPorArchivoVersion(req.params.id, objetivo.id);
-    } else {
-      const { categoria, activa } = await coleccionesDeCategoria(item);
-      if (categoria && activa) {
-        await getDB().collection(activa).deleteMany({ archivoId: req.params.id, versionArchivo: objetivo.id }).catch(() => {});
-      }
-      rag.eliminarPorArchivoVersion(req.params.id, objetivo.id).catch(() => {});
-    }
+    await rag.eliminarPorArchivoVersion(req.params.id, objetivo.id);
 
     const restantes = versiones.filter((v) => v.id !== objetivo.id);
     const activaId = item.versionArchivoActual;
@@ -4673,9 +4260,7 @@ app.delete('/api/archivos/:id/versiones/:versionId', verifyToken, async (req, re
       actualizadoEn: new Date(),
     });
 
-    if (rag.backendUnificadoActivo()) {
-      await rag.activarVersionArchivo(req.params.id, nuevaActiva.id);
-    }
+    await rag.activarVersionArchivo(req.params.id, nuevaActiva.id);
 
     emitirEventoSistema({
       tipo: 'archivo_version_eliminada',
@@ -4787,7 +4372,7 @@ app.put('/api/monitoreo/:id', verifyToken, async (req, res) => {
     const documento = await referencia.get();
     if (!documento.exists) return res.status(404).json({ ok: false, error: 'Enlace no encontrado.' });
     const item = documento.data();
-    const esAdministrador = req.user.rol === 'administrador';
+    const esAdministrador = ragCategorias.esAdministrador(req.user.rol);
     if (!esAdministrador && item.propietarioUid !== req.user.uid) return res.status(403).json({ ok: false, error: 'Solo puedes editar enlaces que tú publicaste.' });
     const datos = {
       nombrePozo: String(req.body.nombrePozo ?? item.nombrePozo ?? '').trim(),
@@ -4812,7 +4397,7 @@ app.delete('/api/monitoreo/:id', verifyToken, async (req, res) => {
     const documento = await referencia.get();
     if (!documento.exists) return res.status(404).json({ ok: false, error: 'Enlace no encontrado.' });
     const item = documento.data();
-    const esAdministrador = req.user.rol === 'administrador';
+    const esAdministrador = ragCategorias.esAdministrador(req.user.rol);
     if (!esAdministrador && item.propietarioUid !== req.user.uid) return res.status(403).json({ ok: false, error: 'Solo puedes eliminar enlaces que tú publicaste.' });
     await referencia.delete();
     res.json({ ok: true, mensaje: 'Enlace eliminado correctamente.' });
@@ -4824,157 +4409,6 @@ app.delete('/api/monitoreo/:id', verifyToken, async (req, res) => {
 // ============================================================
 // CHATBOT RAG - STREAMING
 // ============================================================
-
-// Dimensiones de embedding por las que ya se avisó, para no repetir el
-// warning en cada documento de la misma consulta.
-const dimensionesAvisadas = new Set();
-
-// Coseno entre dos vectores. Los embeddings llegan normalizados, así que el
-// producto escalar basta; se divide igualmente para no depender de eso.
-function similitudCoseno(a, b) {
-  // Un vector de otra dimensión no es comparable: recortar al mínimo común
-  // daría un score sin significado (comparar solo un prefijo de dimensiones).
-  if (a.length !== b.length) {
-    const clave = `${a.length}->${b.length}`;
-    if (!dimensionesAvisadas.has(clave)) {
-      dimensionesAvisadas.add(clave);
-      console.warn(
-        `[RAG] Dimensiones de embedding distintas (${a.length} consulta vs ${b.length} documento). ` +
-        `El documento se ignora; indica que se usaron modelos/dimensiones distintas al indexar.`
-      );
-    }
-    return 0;
-  }
-
-  let dot = 0;
-  let normaA = 0;
-  let normaB = 0;
-  const largo = Math.min(a.length, b.length);
-  for (let i = 0; i < largo; i += 1) {
-    dot += a[i] * b[i];
-    normaA += a[i] * a[i];
-    normaB += b[i] * b[i];
-  }
-  if (!normaA || !normaB) return 0;
-  return dot / (Math.sqrt(normaA) * Math.sqrt(normaB));
-}
-
-// Respaldo para categorías sin índice vectorial en Atlas: recorre los
-// documentos de la colección y devuelve los más parecidos al vector de la
-// consulta. Solo es adecuado mientras la colección sea pequeña, por eso la
-// consola avisa para crear el índice en Atlas cuando el volumen crezca.
-const MAX_DOCUMENTOS_REVISADOS = Number(process.env.RAG_MEMORY_FALLBACK_LIMIT || 1200);
-
-async function buscarPorSimilitudEnMemoria(coleccion, vectorConsulta, fuente, limite) {
-  const documentos = await coleccion
-    .find(
-      { embedding: { $exists: true } },
-      {
-        projection: {
-          manualId: 1,
-          recursoId: 1,
-          archivoId: 1,
-          nombreManual: 1,
-          titulo_seccion: 1,
-          rutaTitulos: 1,
-          pagina: 1,
-          contenido_texto: 1,
-          embedding: 1,
-        },
-      }
-    )
-    .limit(MAX_DOCUMENTOS_REVISADOS)
-    .maxTimeMS(Number(process.env.RAG_MEMORY_FALLBACK_MAX_TIME_MS || 3000))
-    .toArray();
-
-  if (!documentos.length) return [];
-
-  const puntuados = documentos.map((documento) => ({
-    documento,
-    score: similitudCoseno(vectorConsulta, documento.embedding),
-  }));
-
-  puntuados.sort((a, b) => b.score - a.score);
-
-  return puntuados
-    .slice(0, limite)
-    .map(({ documento, score }) => {
-      const { embedding, ...resto } = documento;
-      return {
-        ...resto,
-        score,
-        categoriaId: fuente.id,
-        categoriaNombre: fuente.nombre,
-        busquedaEnMemoria: true,
-      };
-    });
-}
-
-const PALABRAS_VACIAS_BUSQUEDA = new Set([
-    'a', 'al', 'algo', 'como', 'con', 'cual', 'cuales', 'cuando', 'cuanto',
-    'cuantos', 'de', 'del', 'dame', 'donde', 'el', 'ella', 'en', 'es', 'esta',
-    'este', 'hay', 'la', 'las', 'lo', 'los', 'mas', 'mi', 'mio', 'para', 'por',
-    'que', 'se', 'si', 'sobre', 'su', 'sus', 'tiene', 'tienen', 'un', 'una',
-    'uno', 'unos', 'unas', 'y',
-]);
-
-function normalizarTerminosBusqueda(texto) {
-    return [...new Set(String(texto || '')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .replace(/baterias?/g, 'battery')
-      .match(/[\p{L}\p{N}]+/gu) || [])]
-      .filter((termino) => !PALABRAS_VACIAS_BUSQUEDA.has(termino));
-}
-
-async function buscarPorTextoEnMemoria(coleccion, pregunta, fuente, limite) {
-    const terminos = normalizarTerminosBusqueda(pregunta);
-    if (!terminos.length) return [];
-
-    const documentos = await coleccion
-      .find(
-        { embedding: { $exists: true } },
-        {
-          projection: {
-            manualId: 1,
-            recursoId: 1,
-            archivoId: 1,
-            nombreManual: 1,
-            titulo_seccion: 1,
-            rutaTitulos: 1,
-            pagina: 1,
-            contenido_texto: 1,
-          },
-        }
-      )
-      .limit(MAX_DOCUMENTOS_REVISADOS)
-      .maxTimeMS(Number(process.env.RAG_MEMORY_FALLBACK_MAX_TIME_MS || 3000))
-      .toArray();
-
-    return documentos
-      .map((documento) => {
-        const contenido = normalizarTerminosBusqueda([
-          documento.nombreManual,
-          documento.titulo_seccion,
-          documento.rutaTitulos,
-          documento.contenido_texto,
-        ].filter(Boolean).join(' '));
-        const terminosEncontrados = terminos.filter((termino) => contenido.includes(termino));
-        const cobertura = terminosEncontrados.length / terminos.length;
-        return { documento, score: cobertura ? 0.56 + (cobertura * 0.44) : 0 };
-      })
-      .filter(({ score }) => score >= 0.56)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limite)
-      .map(({ documento, score }) => ({
-        ...documento,
-        score,
-        categoriaId: fuente.id,
-        categoriaNombre: fuente.nombre,
-        busquedaLexica: true,
-      }));
-}
 
 // La colección de Starlink se lee en cada pregunta. Cambia poco y es pequeña,
 // así que se cachea un minuto y se invalida al crear/editar/eliminar un kit.
@@ -5188,6 +4622,13 @@ app.post(
           }
         };
 
+      // Se activa si el usuario cierra el chat antes de terminar la respuesta:
+      // Gemini/Ollama dejan de generar y no se intenta ningún respaldo.
+      const cancelacion = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) cancelacion.abort();
+      });
+
       enviarEvento({
         tipo:
           'estado',
@@ -5257,6 +4698,63 @@ app.post(
       const solicitaConteoHerramientas = /\b(?:cuant\w*|cantidad|numero|total)\b/.test(preguntaHerramientas);
       const consultaConteoHerramientas = /\bherramientas?\b/.test(preguntaHerramientas)
         && solicitaConteoHerramientas;
+      // "¿Cuántas herramientas hay en (el kit) Telemetrix?": el lugar no es un
+      // kit numerado, así que antes se respondía el total general (67). Si la
+      // pregunta nombra una ubicación real, se cuenta solo esa, por tipo.
+      const lugaresConteoHerramientas = consultaConteoHerramientas && !/\bkits?\s*0*\d+\b/.test(preguntaHerramientas)
+        ? await inventorySync.buscarPorUbicacion(preguntaLimpia).catch(() => null)
+        : null;
+      if (lugaresConteoHerramientas?.length) {
+        // "...y puedes nombrarlas?", "cuáles son", "lístalas": además del
+        // conteo por tipo se muestran los identificadores de cada herramienta.
+        const pideNombresHerramientas = /\b(?:nombr\w*|cuales|lista\w*|enumer\w*|menciona\w*|detall\w*|muestra\w*|identificador\w*|codigos?|series?)\b/
+          .test(preguntaHerramientas);
+        const bloques = lugaresConteoHerramientas.map(({ inventario, ubicacion, registros }) => {
+          const porTipo = new Map();
+          const estadoComun = valorComun(registros, (registro) => (inventario === 'mwd'
+            ? registro.metadata_original?.status || registro.metadata_original?.estado
+            : registro.metadata_original?.estado));
+          for (const registro of registros) {
+            const m = registro.metadata_original || {};
+            const esMwd = inventario === 'mwd';
+            const tipo = esMwd
+              ? (/^battery$/i.test(m.tool_type || m.nombre || '') ? 'Batería' : (m.tool_type || m.nombre || 'Sin tipo'))
+              : String(m.nombre || 'Sin tipo').toLowerCase().replace(/(^|[\s-])\p{L}/gu, (letra) => letra.toUpperCase());
+            const identificador = esMwd
+              ? inventorySync.identificadorVisible(registro, 'mwd')
+              : (m.serial_number || m.descripcion || m.nombre || 'Sin serie');
+            const porcentaje = esMwd ? inventorySync.obtenerPorcentajeInventario(m) : null;
+            const estadoDetalle = [
+              esMwd ? null : m.descripcion,
+              estadoComun ? null : (esMwd ? (m.status || m.estado) : m.estado),
+              porcentaje !== null ? `${porcentaje}%` : null,
+            ].filter(Boolean).join(' · ');
+            if (!porTipo.has(tipo)) porTipo.set(tipo, []);
+            porTipo.get(tipo).push(`  - **${identificador}**${estadoDetalle ? ` — ${estadoDetalle}` : ''}`);
+          }
+          const detalle = [...porTipo.entries()]
+            .sort(([a], [b]) => a.localeCompare(b, 'es'))
+            .map(([tipo, items]) => (pideNombresHerramientas
+              ? `- **${tipo}** (${items.length})\n${items.join('\n')}`
+              : `- **${tipo}:** ${items.length}`))
+            .join('\n');
+          const origen = inventario === 'mwd' ? 'inventario MWD' : 'inventario de Motores';
+          return `En **${ubicacion}** hay **${registros.length}** herramientas del ${origen}${estadoComun ? ` (todas en estado ${estadoComun})` : ''}:\n\n${detalle}`;
+        });
+        enviarEvento({ tipo: 'texto', texto: bloques.join('\n\n') });
+        enviarEvento({
+          tipo: 'fuentes',
+          fuentes: lugaresConteoHerramientas.map(({ inventario, ubicacion, registros }) => ({
+            documento: inventario === 'mwd' ? 'Inventario MWD' : 'Inventario de Motores',
+            seccion: `${ubicacion} (${registros.length})`,
+            relevancia: 1,
+            descargas: [],
+          })),
+        });
+        enviarEvento({ tipo: 'fin' });
+        log.debug(`Conteo de herramientas por ubicación: ${lugaresConteoHerramientas.map(({ ubicacion, registros }) => `${ubicacion}=${registros.length}`).join(', ')}.`);
+        return res.end();
+      }
       if (consultaConteoHerramientas) {
         const kitsSolicitados = [...preguntaHerramientas.matchAll(/\bkits?\s*0*(\d+)\b|\by\s*0*(\d+)\b/g)]
           .map((match) => String(Number(match[1] || match[2])))
@@ -5281,7 +4779,7 @@ app.post(
           tipo: 'fuentes',
           fuentes: registrosHerramientas.map((registro) => ({
             documento: 'Inventario MWD',
-            seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+            seccion: inventorySync.identificadorVisible(registro),
             relevancia: 1,
             descargas: [],
           })),
@@ -5341,12 +4839,12 @@ app.post(
         const pideConteoInspeccion = /\b(?:cuant\w*|cantidad|numero|total)\b/.test(preguntaInspeccionMotores);
         const detallesInspeccion = registrosInspeccion.map((registro) => {
           const metadata = registro.metadata_original || {};
-          const codigo = metadata.codigo_visible || registro.codigo;
           const descripcion = [metadata.nombre, metadata.descripcion]
             .filter(Boolean)
-            .join(' — ');
-          const inspeccion = metadata.inspeccion || metadata.observaciones || '';
-          return `- ${codigo}${descripcion ? `: ${descripcion}` : ''} (${inspeccion})`;
+            .join(' — ') || 'Equipo';
+          const serie = metadata.serial_number ? ` · Serie ${metadata.serial_number}` : '';
+          const inspeccion = estadoInspeccion ? '' : metadata.inspeccion || metadata.observaciones || '';
+          return `- ${descripcion}${serie}${inspeccion ? ` (${inspeccion})` : ''}`;
         });
         const textoInspeccion = registrosInspeccion.length
           ? pideConteoInspeccion
@@ -5358,7 +4856,7 @@ app.post(
           tipo: 'fuentes',
           fuentes: registrosInspeccion.map((registro) => ({
             documento: 'Inventario de Motores',
-            seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+            seccion: inventorySync.identificadorVisible(registro),
             relevancia: 1,
             descargas: [],
           })),
@@ -5374,14 +4872,13 @@ app.post(
         const registrosFecha = await inventorySync.buscarMotoresPorFechaRegistro(preguntaLimpia);
         let textoFecha;
         if (registrosFecha === null) {
-          textoFecha = 'Indícame el número de serie, código o descripción del motor para buscar su fecha de registro.';
+          textoFecha = 'Indícame el número de serie o la descripción del motor para buscar su fecha de registro.';
         } else if (registrosFecha.length) {
           textoFecha = registrosFecha.map((registro) => {
             const metadata = registro.metadata_original || {};
-            const codigo = metadata.codigo_visible || registro.codigo;
+            const descripcion = metadata.descripcion || metadata.nombre || 'Equipo';
             const identificador = metadata.serial_number ? `, serie ${metadata.serial_number}` : '';
-            const descripcion = metadata.descripcion ? ` — ${metadata.descripcion}` : '';
-            return `${codigo}${identificador}${descripcion}: fecha de registro ${metadata.fecha_registro}.`;
+            return `${descripcion}${identificador}: fecha de registro ${metadata.fecha_registro}.`;
           }).join('\n');
         } else {
           textoFecha = 'No encontré un motor coincidente con ese identificador que tenga una fecha de registro disponible.';
@@ -5391,13 +4888,106 @@ app.post(
           tipo: 'fuentes',
           fuentes: (registrosFecha || []).map((registro) => ({
             documento: 'Inventario de Motores',
-            seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+            seccion: inventorySync.identificadorVisible(registro),
             relevancia: 1,
             descargas: [],
           })),
         });
         enviarEvento({ tipo: 'fin' });
         log.debug(`Consulta de fecha de registro de Motores: ${registrosFecha?.length ?? 0} coincidencias.`);
+        return res.end();
+      }
+
+      // ========================================================
+      // 0A. FICHA DE UNA HERRAMIENTA (MWD O MOTORES) POR SU CÓDIGO
+      // ========================================================
+      // Siempre los mismos campos y en el mismo orden, sin pasar por el
+      // modelo: así no aparecen campos ajenos (como "Día de pago" o "Monto")
+      // ni datos inventados.
+      const fichasHerramienta = await inventorySync.buscarFichasPorIdentificador(preguntaLimpia)
+        .catch((error) => {
+          log.warn('[FICHA] No se pudo buscar la herramienta por código:', error.message);
+          return [];
+        });
+      if (fichasHerramienta.length) {
+        const conValor = (valor) => valor !== undefined && valor !== null && String(valor).trim() !== '';
+        const fechaCorta = (valor) => {
+          const coincidencia = String(valor || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+          return coincidencia ? `${coincidencia[3]}/${coincidencia[2]}/${coincidencia[1]}` : String(valor || '');
+        };
+        const titulo = (valor) => String(valor || '').toLowerCase().replace(/(^|\s)\p{L}/gu, (letra) => letra.toUpperCase());
+        const siNo = (valor) => (/^(yes|si|sí|true|1)$/i.test(String(valor).trim()) ? 'Sí' : /^(no|false|0)$/i.test(String(valor).trim()) ? 'No' : valor);
+        const nombreSeccionMotor = { '12,25': '12 1/4"', '8,5': '8 1/2"' };
+
+        const armarFicha = ({ inventario, registro }) => {
+          const m = registro.metadata_original || {};
+          if (inventario === 'mwd') {
+            const tipo = m.tool_type || m.nombre || 'Herramienta';
+            const tipoVisible = /^battery$/i.test(tipo) ? 'Batería' : tipo;
+            const identificador = inventorySync.identificadorVisible(registro, 'mwd');
+            const porcentaje = inventorySync.obtenerPorcentajeInventario(m);
+            const campos = [
+              ['Tipo', tipoVisible],
+              ['Estado', m.status || m.estado],
+              ['Ubicación', m.location || m.ubicacion],
+              [/^battery$/i.test(tipo) ? 'Carga' : 'Porcentaje', porcentaje !== null ? `${porcentaje}%` : null],
+              ['Horas de operación', m.run_hours],
+              ['Horas circuladas', m.circulated_hours],
+              ['Requiere mantenimiento', conValor(m.requires_maintenance) ? siNo(m.requires_maintenance) : null],
+              ['Último mantenimiento', conValor(m.last_maintenance_date || m.ultimo_mantenimiento) ? fechaCorta(m.last_maintenance_date || m.ultimo_mantenimiento) : null],
+              ['Observaciones', m.notes || m.observaciones],
+            ];
+            return {
+              encabezado: `**${tipoVisible} ${identificador}**`,
+              origen: 'Inventario MWD',
+              seccion: identificador,
+              campos,
+            };
+          }
+          const nombre = titulo(m.nombre || 'Equipo');
+          const serie = m.serial_number;
+          const campos = [
+            ['Descripción', m.descripcion],
+            ['Serie', serie],
+            ['Sección', conValor(m.seccion) ? (nombreSeccionMotor[m.seccion] || m.seccion) : null],
+            ['Conexión', m.pin_box_cnx],
+            ['Estado', m.estado],
+            ['Inspección', m.inspeccion],
+            ['Ubicación', m.ubicacion],
+            ['Observaciones', m.observaciones],
+            ['Fecha de registro', conValor(m.fecha_registro) ? fechaCorta(m.fecha_registro) : null],
+          ];
+          return {
+            encabezado: `**${nombre}${serie ? ` ${serie}` : ''}**`,
+            origen: 'Inventario de Motores',
+            seccion: inventorySync.identificadorVisible(registro, 'motores'),
+            campos,
+          };
+        };
+
+        const fichas = fichasHerramienta.map(armarFicha);
+        const listaCampos = (campos, sangria = '') => campos
+          .filter(([, valor]) => conValor(valor))
+          .map(([etiqueta, valor]) => `${sangria}- **${etiqueta}:** ${valor}`)
+          .join('\n');
+        const textoFicha = fichas.length === 1
+          ? `Esta es la información de ${fichas[0].encabezado} del ${fichas[0].origen.replace('Inventario', 'inventario')}:\n\n${listaCampos(fichas[0].campos)}`
+          : `Encontré **${fichas.length}** equipos con ese identificador:\n\n${fichas
+            .map((ficha) => `- ${ficha.encabezado} (${ficha.origen})\n${listaCampos(ficha.campos, '  ')}`)
+            .join('\n')}`;
+
+        enviarEvento({ tipo: 'texto', texto: textoFicha });
+        enviarEvento({
+          tipo: 'fuentes',
+          fuentes: fichas.map((ficha) => ({
+            documento: ficha.origen,
+            seccion: ficha.seccion,
+            relevancia: 1,
+            descargas: [],
+          })),
+        });
+        enviarEvento({ tipo: 'fin' });
+        log.debug(`Ficha de herramienta resuelta: ${fichas.map((ficha) => ficha.encabezado).join(', ')}.`);
         return res.end();
       }
 
@@ -5428,7 +5018,7 @@ app.post(
           if (solicitaConteoMultiple) return `**${etiqueta}:** ${registros.length}`;
           const identificadores = registros.map((registro) => {
             const metadata = registro.metadata_original || {};
-            const codigo = metadata.tool_id || metadata.codigo_visible || registro.codigo;
+            const codigo = inventorySync.identificadorVisible(registro, 'mwd');
             const ubicacion = metadata.ubicacion || metadata.location;
             return `  - ${codigo}${ubicacion ? ` (${ubicacion})` : ''}`;
           });
@@ -5443,7 +5033,7 @@ app.post(
           tipo: 'fuentes',
           fuentes: registrosMultiples.map((registro) => ({
             documento: 'Inventario MWD',
-            seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+            seccion: inventorySync.identificadorVisible(registro),
             relevancia: 1,
             descargas: [],
           })),
@@ -5459,12 +5049,14 @@ app.post(
         || clasificacionInventario?.solicitaUbicacion) {
         const registros = await inventorySync.buscarInventario(preguntaLimpia, clasificacionInventario);
         const codigoKit = clasificacionInventario.kit?.padStart(2, '0');
+        // Lugar consultado (kit o ubicación nombrada) para el texto de la respuesta.
+        const lugarConsulta = codigoKit ? `el Kit ${codigoKit}` : clasificacionInventario.ubicacionFiltrada || null;
         if (clasificacionInventario.solicitaUbicacion) {
           const ubicaciones = new Map();
           for (const registro of registros) {
             const metadata = registro.metadata_original || {};
             const ubicacion = metadata.ubicacion || metadata.location || 'Sin ubicación registrada';
-            const identificador = metadata.tool_id || metadata.codigo_visible;
+            const identificador = metadata.tool_id;
             const codigoNoDisponible = !identificador || /^na|n\/a|sin-tool-id$/i.test(identificador);
             const nombreEquipo = clasificacionInventario.equipo.nombre.toLowerCase();
             const nombreVisible = /\bbattery\b/.test(nombreEquipo)
@@ -5504,14 +5096,14 @@ app.post(
             })[filtroPorcentaje.operador]} ${filtroPorcentaje.valor}%`
             : '';
           const textoUbicaciones = registros.length
-            ? `Hay **${registros.length}** ${nombrePlural}${calificadorOperativo}${calificadorPorcentaje}${codigoKit ? ` en el Kit ${codigoKit}` : ''}.\n\n**Ubicaciones y equipos:**\n${detalleUbicaciones}`
+            ? `Hay **${registros.length}** ${nombrePlural}${calificadorOperativo}${calificadorPorcentaje}${lugarConsulta ? ` en ${lugarConsulta}` : ''}.\n\n**Ubicaciones y equipos:**\n${detalleUbicaciones}`
             : `No encontré registros de ${nombrePlural} con ubicación en el inventario.`;
           enviarEvento({ tipo: 'texto', texto: textoUbicaciones });
           enviarEvento({
             tipo: 'fuentes',
             fuentes: registros.map((registro) => ({
               documento: 'Inventario MWD',
-              seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+              seccion: inventorySync.identificadorVisible(registro),
               relevancia: 1,
               descargas: [],
             })),
@@ -5523,7 +5115,7 @@ app.post(
         if (clasificacionInventario.solicitaDescripcion || clasificacionInventario.solicitaNotas) {
           const lineasDescripciones = registros.map((registro, indice) => {
             const metadata = registro.metadata_original || {};
-            const codigo = metadata.codigo_visible || registro.codigo;
+            const codigo = inventorySync.identificadorVisible(registro, 'mwd');
             const descripcion = clasificacionInventario.solicitaNotas
               ? String(metadata.observaciones || '').trim()
               : String(metadata.observaciones || '').trim()
@@ -5548,7 +5140,7 @@ app.post(
             tipo: 'fuentes',
             fuentes: registros.map((registro) => ({
               documento: 'Inventario MWD',
-              seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+              seccion: inventorySync.identificadorVisible(registro),
               relevancia: 1,
               descargas: [],
             })),
@@ -5573,7 +5165,7 @@ app.post(
             : /\belectronic\b/.test(tipoNormalizado)
               ? 'Equipo electrónico'
               : nombreEquipo;
-          const alcance = codigoKit ? ` en el Kit ${codigoKit}` : '';
+          const alcance = lugarConsulta ? ` en ${lugarConsulta}` : '';
           const pideSoloConteo = clasificacionInventario.solicitaListado
             && !clasificacionInventario.solicitaDetalleOperativos;
           if (pideSoloConteo) {
@@ -5585,7 +5177,7 @@ app.post(
               tipo: 'fuentes',
               fuentes: registros.map((registro) => ({
                 documento: 'Inventario MWD',
-                seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+                seccion: inventorySync.identificadorVisible(registro),
                 relevancia: 1,
                 descargas: [],
               })),
@@ -5595,10 +5187,11 @@ app.post(
             return res.end();
           }
 
+          const ubicacionComun = valorComun(registros, (registro) => registro.metadata_original?.ubicacion || registro.metadata_original?.location);
           const detalleOperativos = registros.map((registro) => {
             const metadata = registro.metadata_original || {};
-            const identificador = metadata.tool_id || metadata.codigo_visible || registro.codigo;
-            const ubicacion = metadata.ubicacion || metadata.location;
+            const identificador = inventorySync.identificadorVisible(registro, 'mwd');
+            const ubicacion = ubicacionComun ? null : metadata.ubicacion || metadata.location;
             const horas = metadata.run_hours;
             const horasCirculadas = metadata.circulated_hours;
             const porcentaje = inventorySync.obtenerPorcentajeInventario(metadata);
@@ -5613,14 +5206,14 @@ app.post(
             return `- **${nombreSingular} ${identificador}**${detalles.length ? ` — ${detalles.join(' · ')}` : ''}`;
           });
           const textoRespuesta = registros.length
-            ? `Hay **${registros.length}** ${nombrePlural} ${adjetivoOperativo}${alcance}:\n\n${detalleOperativos.join('\n')}`
+            ? `Hay **${registros.length}** ${nombrePlural} ${adjetivoOperativo}${alcance || (ubicacionComun ? `, todas en ${ubicacionComun}` : '')}:\n\n${detalleOperativos.join('\n')}`
             : `No hay ${nombrePlural} ${adjetivoOperativo}${alcance} ${participioRegistrado} en el inventario.`;
           enviarEvento({ tipo: 'texto', texto: textoRespuesta });
           enviarEvento({
             tipo: 'fuentes',
             fuentes: registros.map((registro) => ({
               documento: 'Inventario MWD',
-              seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+              seccion: inventorySync.identificadorVisible(registro),
               relevancia: 1,
               descargas: [],
             })),
@@ -5630,15 +5223,18 @@ app.post(
           return res.end();
         }
 
+        const ubicacionComunListado = valorComun(registros, (registro) => registro.metadata_original?.ubicacion || registro.metadata_original?.location);
         const lineasCodigos = registros.map((registro) => {
           const metadata = registro.metadata_original || {};
-          const codigo = metadata.codigo_visible || registro.codigo;
-          const ubicacion = metadata.ubicacion || metadata.location;
+          const codigo = inventorySync.identificadorVisible(registro, 'mwd');
+          const ubicacion = ubicacionComunListado ? null : metadata.ubicacion || metadata.location;
           return `- **${codigo}**${ubicacion ? ` · ${ubicacion}` : ''}`;
         });
-        const alcance = codigoKit ? `en el Kit ${codigoKit}` : 'en el inventario MWD completo';
+        const alcance = lugarConsulta
+          ? `en ${lugarConsulta}`
+          : ubicacionComunListado ? `(todos en ${ubicacionComunListado})` : 'en el inventario MWD completo';
         const textoRespuesta = registros.length
-          ? `Hay **${registros.length}** registros de ${clasificacionInventario.equipo.etiqueta} ${alcance}.\n\n**Códigos visibles:**\n${lineasCodigos.join('\n')}`
+          ? `Hay **${registros.length}** registros de ${clasificacionInventario.equipo.etiqueta} ${alcance}.\n\n**Tool IDs:**\n${lineasCodigos.join('\n')}`
           : `No hay registros de ${clasificacionInventario.equipo.etiqueta} ${alcance}.`;
 
         enviarEvento({ tipo: 'texto', texto: textoRespuesta });
@@ -5646,7 +5242,7 @@ app.post(
           tipo: 'fuentes',
           fuentes: registros.map((registro) => ({
             documento: 'Inventario MWD',
-            seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+            seccion: inventorySync.identificadorVisible(registro),
             relevancia: 1,
             descargas: [],
           })),
@@ -5712,19 +5308,31 @@ app.post(
             consultaMotores.seccion ? '' : `**Por sección:** ${contarPor('seccion', nombreSeccion)}`,
           ].filter(Boolean).join('\n');
           const LIMITE_LISTADO = 40;
-          const lineas = registrosMotores.slice(0, LIMITE_LISTADO).map((registro) => {
+          const listados = registrosMotores.slice(0, LIMITE_LISTADO);
+          // Lo que ya filtró la pregunta (estado) o que es igual en todos no
+          // se repite en cada línea; con varias ubicaciones se agrupa por ellas.
+          const estadoComun = consultaMotores.estado
+            || valorComun(registrosMotores, (registro) => registro.metadata_original?.estado);
+          const ubicaciones = new Map();
+          for (const registro of listados) {
             const metadata = registro.metadata_original || {};
+            const ubicacion = metadata.ubicacion || 'Sin ubicación registrada';
             const detalles = [
-              metadata.descripcion || metadata.nombre || '',
-              metadata.serial_number ? `Serie ${metadata.serial_number}` : '',
-              metadata.ubicacion || '',
-              metadata.estado || '',
+              metadata.serial_number ? `Serie ${metadata.serial_number}` : 'Sin serie',
+              estadoComun ? '' : metadata.estado || '',
             ].filter(Boolean).join(' · ');
-            return `- **Código ${metadata.codigo_visible || registro.codigo}**${detalles ? ` — ${detalles}` : ''}`;
-          });
-          const resto = registrosMotores.length - lineas.length;
+            if (!ubicaciones.has(ubicacion)) ubicaciones.set(ubicacion, []);
+            ubicaciones.get(ubicacion).push(`**${metadata.descripcion || metadata.nombre || 'Equipo'}** — ${detalles}`);
+          }
+          const cuerpo = ubicaciones.size === 1
+            ? `**Ubicación:** ${[...ubicaciones.keys()][0]}\n\n${[...ubicaciones.values()][0].map((linea) => `- ${linea}`).join('\n')}`
+            : [...ubicaciones.entries()]
+              .sort(([a], [b]) => a.localeCompare(b, 'es', { numeric: true }))
+              .map(([ubicacion, items]) => `- **${ubicacion}** (${items.length})\n${items.map((linea) => `  - ${linea}`).join('\n')}`)
+              .join('\n');
+          const resto = registrosMotores.length - listados.length;
           textoMotores = `Hay **${registrosMotores.length}** ${etiquetaTipos}${filtros ? ` ${filtros}` : ''} en el inventario de Motores.`
-            + `${resumen ? `\n${resumen}` : ''}\n\n${lineas.join('\n')}`
+            + `${resumen ? `\n${resumen}` : ''}\n\n${cuerpo}`
             + `${resto > 0 ? `\n\n… y ${resto} registros más.` : ''}`;
         }
 
@@ -5733,7 +5341,7 @@ app.post(
           tipo: 'fuentes',
           fuentes: registrosMotores.slice(0, 40).map((registro) => ({
             documento: 'Inventario de Motores',
-            seccion: registro.metadata_original?.codigo_visible || registro.codigo,
+            seccion: inventorySync.identificadorVisible(registro),
             relevancia: 1,
             descargas: [],
           })),
@@ -5744,292 +5352,212 @@ app.post(
       }
 
       // ========================================================
+      // 0C. CONTENIDO DE UN KIT O UBICACIÓN COMPLETA (MWD Y MOTORES)
+      // ========================================================
+      // "¿Qué hay en el Kit 03?", "equipos en Telemetrix", "qué tiene el Rack
+      // #04": antes iban a embeddings + Gemini (varios segundos y a veces
+      // incompleto). Ahora se listan todos los registros de esa ubicación,
+      // agrupados por tipo. Solo se activa si la pregunta pide contenido o
+      // información y nombra una ubicación real del inventario.
+      const pideContenidoUbicacion = !inventorySync.esPreguntaDeDocumentacion(preguntaLimpia) && /\b(?:que|cuales|cuantos?|cuantas?|lista\w*|hay|tiene\w*|contiene\w*|herramientas?|equipos?|informacion|inventario|detalle\w*|muestra\w*|dame|brinda\w*|todo|todos|todas|completo)\b/
+        .test(normalizar(preguntaLimpia));
+      // Si además nombra un tipo de equipo MWD ("baterías del kit 3"), se
+      // listan solo los de ese tipo en esa ubicación.
+      const equipoEnUbicacion = clasificacionInventario?.equipo?.nombre || null;
+      const ubicacionesConsultadas = (pideContenidoUbicacion || equipoEnUbicacion)
+        ? await inventorySync.buscarPorUbicacion(preguntaLimpia)
+          .then((lugares) => (equipoEnUbicacion && lugares
+            ? lugares
+              .filter(({ inventario }) => inventario === 'mwd')
+              .map((lugar) => ({
+                ...lugar,
+                registros: lugar.registros.filter((registro) => registro.metadata_original?.nombre === equipoEnUbicacion),
+              }))
+            : lugares))
+          .catch((error) => {
+            log.warn('[UBICACION] No se pudo buscar la ubicación:', error.message);
+            return null;
+          })
+        : null;
+      if (ubicacionesConsultadas?.length) {
+        const tituloTipo = (valor) => String(valor || 'Sin tipo').toLowerCase()
+          .replace(/(^|[\s-])\p{L}/gu, (letra) => letra.toUpperCase());
+        const bloques = ubicacionesConsultadas.map(({ inventario, ubicacion, registros }) => {
+          if (!registros.length) {
+            return `No hay ${equipoEnUbicacion ? `equipos ${equipoEnUbicacion}` : 'registros'} en **${ubicacion}** según el inventario.`;
+          }
+          const grupos = new Map();
+          const estadoComun = valorComun(registros, (registro) => (inventario === 'mwd'
+            ? registro.metadata_original?.status || registro.metadata_original?.estado
+            : registro.metadata_original?.estado));
+          for (const registro of registros) {
+            const m = registro.metadata_original || {};
+            const esMwd = inventario === 'mwd';
+            const tipo = esMwd
+              ? (/^battery$/i.test(m.tool_type || m.nombre || '') ? 'Batería' : (m.tool_type || m.nombre || 'Sin tipo'))
+              : tituloTipo(m.nombre);
+            const identificador = esMwd
+              ? inventorySync.identificadorVisible(registro, 'mwd')
+              : (m.serial_number || m.descripcion || m.nombre || 'Sin serie');
+            const porcentaje = esMwd ? inventorySync.obtenerPorcentajeInventario(m) : null;
+            const detalle = [
+              esMwd ? null : m.descripcion,
+              estadoComun ? null : (esMwd ? (m.status || m.estado) : m.estado),
+              porcentaje !== null ? `${porcentaje}%` : null,
+            ].filter(Boolean).join(' · ');
+            if (!grupos.has(tipo)) grupos.set(tipo, []);
+            grupos.get(tipo).push(`  - **${identificador}**${detalle ? ` — ${detalle}` : ''}`);
+          }
+          const lineas = [...grupos.entries()]
+            .sort(([a], [b]) => a.localeCompare(b, 'es'))
+            .map(([tipo, items]) => `- **${tipo}** (${items.length})\n${items.join('\n')}`)
+            .join('\n');
+          const origen = inventario === 'mwd' ? 'inventario MWD' : 'inventario de Motores';
+          return `En **${ubicacion}** hay **${registros.length}** ${registros.length === 1 ? 'registro' : 'registros'} del ${origen}${estadoComun && registros.length > 1 ? ` (todos en estado ${estadoComun})` : ''}:\n\n${lineas}`;
+        });
+        enviarEvento({ tipo: 'texto', texto: bloques.join('\n\n') });
+        enviarEvento({
+          tipo: 'fuentes',
+          fuentes: ubicacionesConsultadas.map(({ inventario, ubicacion, registros }) => ({
+            documento: inventario === 'mwd' ? 'Inventario MWD' : 'Inventario de Motores',
+            seccion: `${ubicacion} (${registros.length})`,
+            relevancia: 1,
+            descargas: [],
+          })),
+        });
+        enviarEvento({ tipo: 'fin' });
+        log.debug(`Contenido de ubicación resuelto: ${ubicacionesConsultadas.map(({ ubicacion, registros }) => `${ubicacion}=${registros.length}`).join(', ')}.`);
+        return res.end();
+      }
+
+      // ========================================================
       // 1. EMBEDDING
       // ========================================================
 
-      const inicioEmbedding =
-        Date.now();
+      // Todo lo que no depende del embedding arranca a la vez que él: antes
+      // permisos, interruptores de Drive/web y las tres búsquedas (RAG,
+      // inventario y web) se esperaban una tras otra.
+      const inicioEmbedding = Date.now();
+
+      // La lista de fuentes se resuelve en el backend a partir de la categoría
+      // de cada documento. El cliente NO puede pedir fuentes: cambiarla a mano
+      // en la petición HTTP no sirve. El Administrador recibe todas las
+      // categorías activas.
+      const fuentesPromesa = ragCategorias.obtenerFuentesPermitidas(req.user.rol);
+      // Si la pregunta es sobre reportes de operaciones, la respuesta sale de
+      // Drive y los folletos solo desviarían la respuesta hacia el catálogo.
+      const pareceReportes = esPreguntaReportesOperaciones(preguntaLimpia);
+      const drivePromesa = pareceReportes ? driveEstaHabilitado() : Promise.resolve(false);
+      // La web de la empresa describe la casa y sus servicios: se consulta para
+      // todos los roles, salvo que el Administrador la apague.
+      const webHabilitadaPromesa = webEmpresa.estaHabilitada();
 
       let vectorConsulta = null;
       let errorEmbedding = null;
-      try {
-        vectorConsulta = await generarEmbedding(preguntaLimpia);
-      } catch (error) {
-        errorEmbedding = error;
-        console.warn(`[CHAT] Gemini no pudo generar el embedding; se usará búsqueda textual y Ollama: ${error.message}`);
-        enviarEvento({
-          tipo: 'estado',
-          mensaje: 'Gemini no está disponible; buscando coincidencias textuales y preparando respuesta local...',
+      const embeddingPromesa = generarEmbedding(preguntaLimpia, { consulta: true })
+        .then((vector) => { vectorConsulta = vector; })
+        .catch((error) => {
+          errorEmbedding = error;
+          console.warn(`[CHAT] Gemini no pudo generar el embedding; se usará búsqueda textual y Ollama: ${error.message}`);
+          enviarEvento({
+            tipo: 'estado',
+            mensaje: 'Gemini no está disponible; buscando coincidencias textuales y preparando respuesta local...',
+          });
         });
+
+      const esPreguntaDeReportes = pareceReportes && await drivePromesa;
+      if (pareceReportes && !esPreguntaDeReportes) {
+        log.debug('Google Drive está deshabilitado globalmente; la consulta de reportes sigue con el RAG.');
       }
 
-      const tiempoEmbedding =
-        Date.now() -
-        inicioEmbedding;
+      // El inventario calcula su propio vector (768 dimensiones), así que no
+      // espera al de Gemini; si falla, cae a la búsqueda por texto.
+      const inventarioPromesa = esPreguntaDeReportes
+        ? Promise.resolve([])
+        : (async () => {
+          const inicioInv = Date.now();
+          const filas = await inventorySync.buscarInventario(preguntaLimpia)
+            .catch((error) => {
+              console.warn(`[CHAT] Búsqueda semántica de inventario falló; se usa la textual: ${error.message}`);
+              return inventorySync.buscarInventarioPorTexto(preguntaLimpia);
+            })
+            .catch((error) => {
+              console.error(`[CHAT] No se pudo consultar el inventario RAG: ${error.message}`);
+              return [];
+            });
+          log.debug(`Inventario RAG: ${filas.length} resultados (${Date.now() - inicioInv} ms)`);
+          return filas;
+        })();
 
-      log.debug(
-        `Embedding: ${tiempoEmbedding} ms`
-      );
+      await embeddingPromesa;
+      const tiempoEmbedding = Date.now() - inicioEmbedding;
+      log.debug(`Embedding: ${tiempoEmbedding} ms`);
+      enviarEvento({ tipo: 'estado', mensaje: 'Buscando información relevante...' });
 
-      enviarEvento({
-        tipo:
-          'estado',
-
-        mensaje:
-          'Buscando información relevante...'
-      });
-
-      // ========================================================
-      // 2. MONGODB VECTOR SEARCH
-      // ========================================================
-
-      const inicioMongo =
-        Date.now();
-
-      const mongoDb =
-        getDB();
-
-      // --------------------------------------------------------
-      // FUENTES AUTORIZADAS PARA EL ROL DE ESTE USUARIO
-      // --------------------------------------------------------
-      // La lista se resuelve en el backend a partir de la categoría
-      // seleccionada en cada documento. El cliente NO puede pedir
-      // fuentes: cambiarla a mano en la petición HTTP no sirve.
-      //
-      // El Administrador recibe todas las categorías activas, así que
-      // una categoría nueva queda disponible para él automáticamente.
-      const fuentesAutorizadas =
-        await ragCategorias.obtenerFuentesPermitidas(
-          req.user.rol
-        );
+      const inicioMongo = Date.now();
+      const [fuentesAutorizadas, webEmpresaHabilitada] = await Promise.all([fuentesPromesa, webHabilitadaPromesa]);
 
       // Defensa en profundidad: además de filtrar en la consulta, se filtran
       // las filas devueltas. Así un documento mal indexado o un cambio de
       // permisos reciente no puede filtrarse por el RAG unificado.
       const idsFuentesAutorizadas = new Set(fuentesAutorizadas.map((fuente) => fuente.id));
+      log.debug(`Rol "${req.user.rol || 'sin rol'}" → fuentes: ${
+        fuentesAutorizadas.length ? fuentesAutorizadas.map((fuente) => fuente.coleccion).join(', ') : 'ninguna'
+      }`);
 
-      log.debug(
-        `Fuentes autorizadas en ${Date.now() - inicioMongo} ms`
-      );
-
-      log.debug(
-        `Rol "${req.user.rol || 'sin rol'}" → fuentes: ${
-          fuentesAutorizadas.length
-            ? fuentesAutorizadas
-                .map((fuente) => fuente.coleccion)
-                .join(', ')
-            : 'ninguna'
-        }`
-      );
-
-      // Se averigua qué categorías tienen búsqueda vectorial disponible.
-      // Atlas no lanza error al consultar un índice inexistente: devuelve
-      // cero filas, así que sin esta comprobación una categoría recién
-      // creada parecería vacía.
-      const indicesDisponibles = await ragCategorias
-        .descubrirIndicesVectoriales()
-        .catch(() => new Map());
-      const fuentesListas = fuentesAutorizadas.map((fuente) => ({
-        ...fuente,
-        tieneIndice: indicesDisponibles.has(fuente.coleccion),
-      }));
-
-      const buscarEnFuente = async (fuente) => {
-        // Las colecciones de papelera nunca participan en la búsqueda.
-        if (ragCategorias.esColeccionPapelera(fuente.coleccion)) return [];
-
-        const inicioFuente = Date.now();
-
-        if (!vectorConsulta) {
-          const porTexto = await buscarPorTextoEnMemoria(
-            mongoDb.collection(fuente.coleccion),
-            preguntaLimpia,
-            fuente,
-            RAG_LIMIT
-          );
-          log.debug(`"${fuente.coleccion}": ${porTexto.length} coincidencias por texto (respaldo sin embedding)`);
-          return porTexto;
-        }
-
-        // Una categoría recién creada todavía no tiene índice vectorial, y
-        // Atlas NO avisa cuando se consulta un índice inexistente: devuelve
-        // cero resultados sin error. Por eso la ruta se decide mirando si el
-        // índice existe, y no confiando en capturar una excepción.
-        if (!fuente.tieneIndice) {
-          const porSimilitud = await buscarPorSimilitudEnMemoria(
-            mongoDb.collection(fuente.coleccion),
+      const ragPromesa = esPreguntaDeReportes
+        ? Promise.resolve([])
+        : (async () => {
+          const inicioUnificado = Date.now();
+          const filas = await rag.buscarUnificado({
             vectorConsulta,
-            fuente,
-            RAG_LIMIT
-          );
-          log.debug(
-            `"${fuente.coleccion}": ${porSimilitud.length} coincidencias por búsqueda directa (${Date.now() - inicioFuente} ms)`
-          );
-          return porSimilitud;
-        }
+            pregunta: preguntaLimpia,
+            categoriaIds: fuentesAutorizadas.map((fuente) => fuente.id),
+            limite: RAG_LIMIT,
+            umbral: RAG_SCORE_THRESHOLD,
+          }).catch((error) => {
+            console.error(`[RAG] Búsqueda unificada falló: ${error.message}`);
+            return [];
+          });
+          log.debug(`Búsqueda unificada: ${filas.length} resultados (${Date.now() - inicioUnificado} ms)`);
+          return [filas];
+        })();
 
-        try {
-          const filas = await mongoDb
-            .collection(fuente.coleccion)
-            .aggregate([
-              {
-                $vectorSearch: {
-                  index: fuente.indiceVectorial,
-
-                  path: 'embedding',
-
-                  queryVector:
-                    vectorConsulta,
-
-                  numCandidates:
-                    RAG_NUM_CANDIDATES,
-
-                  limit: RAG_LIMIT
-                }
-              },
-
-              {
-                $project: {
-                  _id: 1,
-
-                  manualId: 1,
-
-                  recursoId: 1,
-
-                  archivoId: 1,
-
-                  nombreManual: 1,
-
-                  titulo_seccion: 1,
-
-                  rutaTitulos: 1,
-
-                  pagina: 1,
-
-                  contenido_texto: 1,
-
-                  score: {
-                    $meta:
-                      'vectorSearchScore'
-                  }
-                }
-              }
-            ])
-            .toArray();
-
-          log.debug(
-            `"${fuente.coleccion}": ${filas.length} por vectorSearch (${Date.now() - inicioFuente} ms)`
-          );
-
-          return filas.map((fila) => ({ ...fila, categoriaId: fuente.id, categoriaNombre: fuente.nombre }));
-        } catch (error) {
-          // El índice existía pero la consulta falló. Se recorre la colección
-          // y se calcula la similitud en memoria para no dejar la categoría
-          // muda.
-          const porSimilitud = await buscarPorSimilitudEnMemoria(
-            mongoDb.collection(fuente.coleccion),
-            vectorConsulta,
-            fuente,
-            RAG_LIMIT
-          );
-          if (porSimilitud.length > 0) {
-            console.warn(
-              `[CHAT] "${fuente.coleccion}" se consultó por búsqueda directa (${error.message}).`
-            );
-            return porSimilitud;
-          }
-          console.error(`[CHAT] No se pudo buscar en "${fuente.coleccion}": ${error.message}`);
-          return [];
-        }
-      };
-
-      // Si la pregunta es sobre reportes de operaciones, la respuesta sale de Drive
-// y los folletos no aportan nada. Antes se buscaban igual: costaban segundos y
-// además contaminaban la respuesta, porque el modelo terminaba contestando
-// sobre el catálogo de productos en lugar de sobre los torque logs.
-const pareceReportes = esPreguntaReportesOperaciones(preguntaLimpia);
-const esPreguntaDeReportes = pareceReportes && await driveEstaHabilitado();
-if (pareceReportes && !esPreguntaDeReportes) {
-  log.debug('Google Drive está deshabilitado globalmente; la consulta de reportes sigue con el RAG.');
-}
-
-const resultadosPorFuente = esPreguntaDeReportes
-        ? []
-        : rag.backendUnificadoActivo()
-          ? await (async () => {
-            const inicioUnificado = Date.now();
-            const filas = await rag.buscarUnificado({
-              vectorConsulta,
-              pregunta: preguntaLimpia,
-              categoriaIds: fuentesAutorizadas.map((fuente) => fuente.id),
-              limite: RAG_LIMIT,
-              umbral: RAG_SCORE_THRESHOLD,
-            }).catch((error) => {
-              console.error(`[RAG] Búsqueda unificada falló: ${error.message}`);
-              return [];
-            });
-            log.debug(`Búsqueda unificada: ${filas.length} resultados (${Date.now() - inicioUnificado} ms)`);
-            return [filas];
-          })()
-          : await Promise.all(
-            fuentesListas.map(buscarEnFuente)
-          );
-
-const resultadosInventario = esPreguntaDeReportes
-  ? []
-  : await (async () => {
-    const inicioInv = Date.now();
-    const filas = await (vectorConsulta
-      ? inventorySync.buscarInventario(preguntaLimpia)
-      : inventorySync.buscarInventarioPorTexto(preguntaLimpia))
-      .catch((error) => {
-        console.error(`[CHAT] No se pudo consultar el inventario RAG: ${error.message}`);
-        return [];
-      });
-    log.debug(`Inventario RAG: ${filas.length} resultados (${Date.now() - inicioInv} ms)`);
-    return filas;
-  })();
-const filasInventario = resultadosInventario.map((fila) => ({
-  nombreManual: fila.tipo === 'mwd' ? 'Registro de inventario MWD' : 'Registro de inventario Motores',
-  titulo_seccion: fila.metadata_original?.codigo_visible || fila.codigo,
-  contenido_texto: fila.texto_plano,
-  score: Number(fila.score || 0),
-  esInventario: true,
-  inventarioTipo: fila.tipo,
-  codigoVisible: fila.metadata_original?.codigo_visible || fila.codigo,
-  metadataOriginal: fila.metadata_original || {},
-}));
-
-// ========================================================
-      // 2B. WEB DE LA EMPRESA (northservices.com.pe)
-      // ========================================================
-      // Esta fuente no es una categoría de conocimiento: describe la casa y sus
-      // servicios, así que se consulta para todos los roles sin mirar la
-      // configuración de permisos. Los reportes de operaciones se saltan este
-      // paso porque su respuesta sale de Drive y el texto comercial de la web
-      // solo desviaría la respuesta hacia el catálogo de productos.
-      // El Administrador puede apagar esta fuente desde Conocimiento y roles;
-      // apagada, el asistente no la consulta (los enlaces a la web siguen
-      // visibles en la interfaz).
-      const webEmpresaHabilitada = await webEmpresa.estaHabilitada();
-      const resultadosWeb = esPreguntaDeReportes || !webEmpresaHabilitada
-        ? []
-        : vectorConsulta
-          ? await (async () => {
-            const inicioWeb = Date.now();
-            const filas = await webEmpresa.buscarEnWebEmpresa(vectorConsulta);
-            log.debug(`Búsqueda en web de la empresa: ${filas.length} resultados (${Date.now() - inicioWeb} ms)`);
-            return filas;
-          })()
-          : [];
-
+      const webPromesa = esPreguntaDeReportes || !webEmpresaHabilitada || !vectorConsulta
+        ? Promise.resolve([])
+        : (async () => {
+          const inicioWeb = Date.now();
+          const filas = await webEmpresa.buscarEnWebEmpresa(vectorConsulta).catch((error) => {
+            console.error(`[WEB] Búsqueda en la web de la empresa falló: ${error.message}`);
+            return [];
+          });
+          log.debug(`Búsqueda en web de la empresa: ${filas.length} resultados (${Date.now() - inicioWeb} ms)`);
+          return filas;
+        })();
       if (!vectorConsulta && webEmpresaHabilitada) {
         console.warn('[CHAT] Se omite la búsqueda semántica en la web porque no hay embedding de consulta.');
       }
 
-      log.debug(
-        `Fragmentos de la web de la empresa recuperados: ${resultadosWeb.length}`
-      );
+      const [resultadosPorFuente, resultadosInventario, resultadosWeb] = await Promise.all([
+        ragPromesa,
+        inventarioPromesa,
+        webPromesa,
+      ]);
+
+      const filasInventario = resultadosInventario.map((fila) => {
+        const identificador = inventorySync.identificadorVisible(fila);
+        return {
+          nombreManual: fila.tipo === 'mwd' ? 'Registro de inventario MWD' : 'Registro de inventario Motores',
+          titulo_seccion: identificador,
+          contenido_texto: fila.texto_plano,
+          score: Number(fila.score || 0),
+          esInventario: true,
+          inventarioTipo: fila.tipo,
+          identificadorVisible: identificador,
+          metadataOriginal: fila.metadata_original || {},
+        };
+      });
+      log.debug(`Fragmentos de la web de la empresa recuperados: ${resultadosWeb.length}`);
 
       const filasContexto = [
         ...resultadosPorFuente
@@ -6076,9 +5604,6 @@ const filasInventario = resultadosInventario.map((fila) => ({
       const deWeb = filasContexto.filter((fila) => fila.origenWeb).length;
       const deInventario = filasContexto.filter((fila) => fila.esInventario).length;
       const vectorial = filasContexto.length - enMemoria - lexica - deWeb - deInventario;
-      const fuentesNoVectoriales = fuentesListas
-        .filter((fuente) => !fuente.tieneIndice)
-        .map((fuente) => fuente.coleccion);
 
       // ========================================================
       // 3. FILTRO
@@ -6101,7 +5626,6 @@ const filasInventario = resultadosInventario.map((fila) => ({
       log.debug(
         `Resumen: consultaDims=${vectorConsulta?.length ?? 0} | ` +
         `vectorial=${vectorial} enMemoria=${enMemoria} lexica=${lexica} web=${deWeb} inventario=${deInventario} | ` +
-        `colecciones SIN índice Atlas: ${fuentesNoVectoriales.join(', ') || 'ninguna'} | ` +
         `relevantes=${resultadosRelevantes.length}`
       );
 
@@ -6146,58 +5670,9 @@ const filasInventario = resultadosInventario.map((fila) => ({
         );
 
       if (pidePrimerLog) {
-        // -------------------------------------------------------------
-        // "el primer torque log SUBIDO" = el que se subió primero.
-        // Se resuelve contra la colección 'archivos' usando creadoEn
-        // (orden real de subida), no por el nombre ni por el score.
-        // -------------------------------------------------------------
-        let nombreMasAntiguoSubido = null;
-
-        try {
-          const torqueDocs = await getDB()
-            .collection('archivos')
-            .find({
-              nombre: {
-                $regex: 'torque[\\s_-]?log',
-                $options: 'i'
-              }
-            })
-            .sort({ creadoEn: 1 })
-            .limit(1)
-            .toArray();
-
-          if (
-            torqueDocs.length > 0 &&
-            torqueDocs[0].nombre
-          ) {
-            nombreMasAntiguoSubido = torqueDocs[0].nombre;
-            log.debug(
-              `Primer torque log SUBIDO (por creadoEn): ${nombreMasAntiguoSubido}`
-            );
-          }
-        } catch (errorSubida) {
-          console.error(
-            `[CHAT] No se pudo resolver orden de subida: ${errorSubida.message}`
-          );
-        }
-
-        if (nombreMasAntiguoSubido) {
-          resultadosRelevantes.sort((a, b) => {
-            if (a.nombreManual === nombreMasAntiguoSubido) return -1;
-            if (b.nombreManual === nombreMasAntiguoSubido) return 1;
-
-            const fa = fechaDesdeNombre(a.nombreManual);
-            const fb = fechaDesdeNombre(b.nombreManual);
-
-            if (fa && fb) return fa.localeCompare(fb);
-            if (fa) return -1;
-            if (fb) return 1;
-
-            return (
-              (b.score || 0) - (a.score || 0)
-            );
-          });
-        } else {
+        // "El primer torque log" se resuelve por la fecha del nombre. Antes se
+        // consultaba una colección 'archivos' en MongoDB que no existe (los
+        // archivos viven en Firestore): siempre volvía vacía y caía aquí.
         const conFecha = resultadosRelevantes
           .map(fila => ({
             fila,
@@ -6235,7 +5710,6 @@ const filasInventario = resultadosInventario.map((fila) => ({
               );
             });
           }
-        }
         }
       } else {
         // Sin pedido explícito de "el primero": aun así, ordena por
@@ -6331,7 +5805,6 @@ const filasInventario = resultadosInventario.map((fila) => ({
 
         try {
           log.debug('Consultando colección starlink_bot...');
-          const mongoDb = getDB();
           const datosStarlink = await obtenerDatosStarlink();
           registrosStarlinkConsultados = datosStarlink.length;
           log.debug(`Se encontraron ${datosStarlink.length} registros de Starlink`);
@@ -6363,13 +5836,53 @@ const filasInventario = resultadosInventario.map((fila) => ({
           // fechas, correo, serie) que ya viene en el contexto de Starlink.
           const preguntaPideMontosFechasStarlink = /\b(?:monto|montos|pago|pagos|pagar|precio|precios|costo|costos|tarifa|tarifas|debe|debemos|deben|deuda|deudas|adeuda|adeudamos|adeudan|adeudado|adeudada|saldo|saldos|pendiente|pendientes|impago|impagos|fecha|fechas|vence|vencen|vencimiento|cuando|renueva|renovacion|informacion|detalle|detalles|datos|completa|completo|todo|todos|correo|serie|antena)\b/.test(consultaStarlink);
           if (consultaPideListadoStarlink && (consultaPideConteoStarlink || preguntaListaStarlink) && !preguntaPideMontosFechasStarlink) {
-            const textoStarlink = consultaPideConteoStarlink
-              ? `Hay **${datosStarlink.length}** equipos Starlink registrados.`
-              : datosStarlink.length
-                ? `Hay **${datosStarlink.length}** equipos Starlink registrados:\n\n${datosStarlink.map((equipo, indice) => (
-                  `${indice + 1}. **${equipo.ubicacion || 'Ubicación no registrada'}**${equipo.codigoKit ? ` — ${equipo.codigoKit}` : ''}`
-                )).join('\n')}`
-                : 'No hay equipos Starlink registrados.';
+            // Resumen útil en vez de solo la cifra: activos/inactivos, por
+            // ubicación, pagos pendientes de los activos y una ficha corta por
+            // kit. Nunca se muestra la contraseña ni el correo.
+            const kitsOrdenados = [...datosStarlink].sort((a, b) => (
+              Number(Boolean(b.estadoActivo)) - Number(Boolean(a.estadoActivo))
+              || String(a.ubicacion || '').localeCompare(String(b.ubicacion || ''), 'es')
+            ));
+            const activosStarlink = kitsOrdenados.filter((kit) => kit.estadoActivo);
+            const inactivosStarlink = kitsOrdenados.filter((kit) => !kit.estadoActivo);
+            const pendientesStarlink = activosStarlink.filter((kit) => kit.estadoPago !== 'pagado');
+            const totalPendienteStarlink = pendientesStarlink.reduce((total, kit) => total + (Number(kit.monto) || 0), 0);
+            const formatoSoles = (valor) => `S/ ${Number(valor || 0).toLocaleString('es-PE', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+            const porUbicacionStarlink = new Map();
+            kitsOrdenados.forEach((kit) => {
+              const ubicacion = kit.ubicacion || 'Sin ubicación';
+              porUbicacionStarlink.set(ubicacion, (porUbicacionStarlink.get(ubicacion) || 0) + 1);
+            });
+            const usoKit = (kit) => String(kit.comentario || '').split(/\s+[—-]\s+/).slice(1).join(' — ').trim()
+              || String(kit.comentario || '').trim();
+            const estadoPagoKit = (kit) => {
+              if (!kit.estadoActivo) return 'Servicio inactivo (no genera pagos)';
+              if (!(Number(kit.monto) > 0)) return 'Sin costo mensual';
+              if (kit.estadoPago === 'pagado') return `Al día · ${formatoSoles(kit.monto)} al mes`;
+              return `Pendiente · ${formatoSoles(kit.monto)}${kit.diaPago ? ` · vence el día ${kit.diaPago}` : ''}`;
+            };
+            const fichaKit = (kit) => [
+              `- **${kit.codigoKit || kit.id || 'Kit sin código'}** — ${kit.estadoActivo ? 'Activo' : 'Inactivo'}`,
+              `  - **Ubicación:** ${kit.ubicacion || 'No registrada'}`,
+              usoKit(kit) ? `  - **Uso:** ${usoKit(kit)}` : null,
+              `  - **Pago:** ${estadoPagoKit(kit)}`,
+            ].filter(Boolean).join('\n');
+            const resumenEstado = [
+              `**${activosStarlink.length}** ${activosStarlink.length === 1 ? 'activo' : 'activos'}`,
+              inactivosStarlink.length ? `**${inactivosStarlink.length}** ${inactivosStarlink.length === 1 ? 'inactivo' : 'inactivos'}` : null,
+            ].filter(Boolean).join(' y ');
+            const lineaUbicaciones = `**Por ubicación:** ${[...porUbicacionStarlink.entries()]
+              .map(([ubicacion, cantidad]) => `${ubicacion} (${cantidad})`).join(', ')}.`;
+            const lineaPagos = pendientesStarlink.length
+              ? `**Pagos pendientes:** ${pendientesStarlink.length} ${pendientesStarlink.length === 1 ? 'kit activo' : 'kits activos'} por ${formatoSoles(totalPendienteStarlink)}.`
+              : activosStarlink.length ? '**Pagos:** todos los kits activos están al día.' : null;
+            const textoStarlink = datosStarlink.length
+              ? [
+                `North Services tiene **${datosStarlink.length}** ${datosStarlink.length === 1 ? 'kit Starlink registrado' : 'kits Starlink registrados'}: ${resumenEstado}.`,
+                [lineaUbicaciones, lineaPagos].filter(Boolean).join('\n\n'),
+                kitsOrdenados.map(fichaKit).join('\n'),
+              ].join('\n\n')
+              : 'No hay equipos Starlink registrados.';
             enviarEvento({ tipo: 'texto', texto: textoStarlink });
             enviarEvento({
               tipo: 'fuentes',
@@ -6388,8 +5901,6 @@ const filasInventario = resultadosInventario.map((fila) => ({
           if (datosStarlink.length > 0) {
             const hoy = new Date();
             const diaActual = hoy.getDate();
-            const mesActual = hoy.getMonth() + 1;
-            const añoActual = hoy.getFullYear();
 
             // ============================================================
             // MATCHING INTELIGENTE
@@ -6639,6 +6150,12 @@ ${datosStarlink.map(renderFichaEquipo).join('\n')}
             'No encontré información suficientemente relevante para responder esta consulta en la documentación, la web oficial ni los sistemas de North Services. Si crees que debería estar disponible, puedes intentar actualizar la información de la página o contactar al administrador.'
         });
 
+        // Sin documentos no hay nada que recuperar; si además la pregunta
+        // pide un análisis, se ofrece Claude.
+        if (esConsultaAnalitica(preguntaLimpia)) {
+          enviarEvento({ tipo: 'sugerencia_claude', enlaces: ENLACES_CLAUDE });
+        }
+
         enviarEvento({
           tipo:
             'metricas',
@@ -6681,32 +6198,43 @@ ${datosStarlink.map(renderFichaEquipo).join('\n')}
 
       const solicitaDescarga = /\b(descarga|descargar|download|software|instalador|archivo|archivos|manual|manuales|brochure|brochures|folleto|folletos|cat[áa]logo|cat[áa]logos|ficha|documento|documentos)\b/i.test(preguntaLimpia);
       const descargasPorFuente = new Map();
-      const consultaInventario = Boolean(clasificacionInventario)
-        || /\b(?:inventario|mwd|battery|bater[ií]as?|motor(?:es)?|transmiter|pulser|herramientas mwd)\b/i.test(preguntaLimpia)
-        || /\b[A-Z]{2,}\d{4,}\b/.test(preguntaLimpia);
+      const consultaInventario = !inventorySync.esPreguntaDeDocumentacion(preguntaLimpia) && (Boolean(clasificacionInventario)
+        || /\b(?:inventario|mwd|battery|bater[ií]as?|motor(?:es)?|transmiter|pulser|herramientas mwd|laptops?|port[aá]tiles?|electr[oó]nicos?)\b/i.test(preguntaLimpia)
+        || /\b[A-Z]{2,}\d{4,}\b/.test(preguntaLimpia));
       const filasConDocumento = resultadosRelevantes.filter((fila) =>
-        fila.recursoId || fila.archivoId || fila.manualId
+        fila.recursoId || fila.archivoId
       );
+      // Sin un pedido explícito de descarga solo se ofrece el documento si es
+      // de lo más relevante de la búsqueda (a 0.03 del mejor score). Antes se
+      // tomaba el primer documento de la lista, que puede venir ordenada por
+      // fecha y no por score, y aparecían PDFs sin relación con la pregunta.
+      const mejorScoreRelevante = Math.max(0, ...resultadosRelevantes.map((fila) => fila.score || 0));
+      const documentoMasRelevante = [...filasConDocumento]
+        .sort((a, b) => (b.score || 0) - (a.score || 0))[0];
+      const documentoPrincipal = documentoMasRelevante
+        && (documentoMasRelevante.score || 0) >= mejorScoreRelevante - 0.03
+        ? [documentoMasRelevante]
+        : [];
       const filasAResolver = respuestaSoloStarlink
         ? []
         : solicitaDescarga
           ? filasConDocumento
           : consultaInventario
             ? []
-            : filasConDocumento.slice(0, 1);
+            : documentoPrincipal;
       const obtenerDescargasFuente = (f) =>
         f.recursoId
           ? (descargasPorFuente.get(`recurso:${f.recursoId}`)?.adjuntos || [])
-          : (f.archivoId
-            ? (descargasPorFuente.get(`archivo:${f.archivoId}`)?.adjuntos || [])
-            : (descargasPorFuente.get(`manual:${f.manualId}`)?.adjuntos || []));
+          : (descargasPorFuente.get(`archivo:${f.archivoId}`)?.adjuntos || []);
       if (filasAResolver.length) {
         const recursosIds = [...new Set(filasAResolver.map((f) => f.recursoId).filter(Boolean))];
         const archivosIds = [...new Set(filasAResolver.map((f) => f.archivoId).filter(Boolean))];
-        const manualesIds = [...new Set(filasAResolver.map((f) => f.manualId).filter(Boolean))];
-        const recursos = await Promise.all(recursosIds.map(async (id) => ({ id, documento: await db.collection('recursos').doc(id).get() })));
-        const archivos = await Promise.all(archivosIds.map(async (id) => ({ id, documento: await db.collection('archivos').doc(id).get() })));
-        const manuales = await Promise.all(manualesIds.map(async (id) => ({ id, documento: await db.collection('manuales').doc(id).get() })));
+        // Ambas colecciones se leen a la vez (antes, una tras otra).
+        const leer = (coleccion, ids) => Promise.all(ids.map(async (id) => ({ id, documento: await db.collection(coleccion).doc(id).get() })));
+        const [recursos, archivos] = await Promise.all([
+          leer('recursos', recursosIds),
+          leer('archivos', archivosIds),
+        ]);
 
         // Verificar si el usuario tiene acceso al módulo software_y_manuales
         const tieneAccesoRecursos = await ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales');
@@ -6752,17 +6280,6 @@ ${datosStarlink.map(renderFichaEquipo).join('\n')}
             }],
           });
         });
-        manuales.forEach(({ id, documento }) => {
-          if (!documento.exists || documento.data().activo !== true) return;
-          const manual = documento.data();
-          descargasPorFuente.set(`manual:${id}`, {
-            adjuntos: [{
-              etiqueta: manual.nombreArchivo || 'manual',
-              nombreArchivo: manual.nombreArchivo,
-              ruta: `/api/manuales/${id}/download`,
-            }],
-          });
-        });
         if (solicitaDescarga) {
           descargasPorFuente.forEach((documento, clave) => {
             const adjuntos = documento.adjuntos.filter((adjunto) =>
@@ -6782,9 +6299,7 @@ ${datosStarlink.map(renderFichaEquipo).join('\n')}
             if (primeraFuenteConDescarga) {
               const claveElegida = primeraFuenteConDescarga.recursoId
                 ? `recurso:${primeraFuenteConDescarga.recursoId}`
-                : primeraFuenteConDescarga.archivoId
-                  ? `archivo:${primeraFuenteConDescarga.archivoId}`
-                  : `manual:${primeraFuenteConDescarga.manualId}`;
+                : `archivo:${primeraFuenteConDescarga.archivoId}`;
               const documento = descargasPorFuente.get(claveElegida);
               descargasPorFuente.clear();
               descargasPorFuente.set(claveElegida, {
@@ -6800,9 +6315,7 @@ ${datosStarlink.map(renderFichaEquipo).join('\n')}
           if (primeraFuenteConDescarga) {
             const claveElegida = primeraFuenteConDescarga.recursoId
               ? `recurso:${primeraFuenteConDescarga.recursoId}`
-              : primeraFuenteConDescarga.archivoId
-                ? `archivo:${primeraFuenteConDescarga.archivoId}`
-                : `manual:${primeraFuenteConDescarga.manualId}`;
+              : `archivo:${primeraFuenteConDescarga.archivoId}`;
             for (const clave of descargasPorFuente.keys()) {
               if (clave !== claveElegida) descargasPorFuente.delete(clave);
             }
@@ -6827,7 +6340,7 @@ ${datosStarlink.map(renderFichaEquipo).join('\n')}
                   : 'Motores';
                 return `
 REGISTRO DE INVENTARIO ${inventarioNombre}
-Código visible del equipo: ${f.codigoVisible}
+Identificador del equipo: ${f.identificadorVisible}
 Tipo de equipo: ${f.metadataOriginal.nombre || 'no especificado'}
 Relevancia: ${Number(f.score || 0).toFixed(4)}
 Datos registrados:
@@ -6974,10 +6487,9 @@ empresa y sus servicios.
 INSTRUCCIÓN ESPECÍFICA PARA INVENTARIOS:
 
 Los bloques "REGISTRO DE INVENTARIO" son filas actuales de los inventarios MWD
-o Motores, no archivos, manuales ni documentos. Usa el campo "Código visible
-del equipo" y no muestres identificadores internos de base de datos ni claves
-compuestas de sincronización. Para MWD, el código visible corresponde al
-identificador Tool ID; si es numérico, se presenta sin ceros iniciales. No
+o Motores, no archivos, manuales ni documentos. Usa el campo "Identificador
+del equipo" (Tool ID en MWD, número de serie en Motores) y nunca muestres
+códigos o identificadores internos de base de datos. No
 conviertas un registro en el nombre de un archivo ni digas que los datos
 provienen de archivos con ese nombre. Responde solo con valores que estén
 presentes en los datos registrados y no atribuyas estados o fechas que no se
@@ -7134,6 +6646,26 @@ REGLAS IMPORTANTES:
 
 13b. Si el CONTEXTO indica "MATERIALES DESCARGABLES", confirma que el usuario puede obtenerlos con el botón de descarga que ya aparece en la interfaz. PROHIBIDO enumerar o mencionar los nombres de esos archivos (nada de ".zip", ".pdf" ni el nombre del archivo).
 
+14. PREGUNTAS QUE EXIGEN UN ANÁLISIS PROFUNDO:
+    - Tu trabajo es responder con lo que dice la documentación, no hacer análisis propios.
+    - Si la pregunta pide algo que el CONTEXTO no resuelve directamente porque exige
+      razonamiento propio (diagnosticar la causa de una falla cruzando síntomas o datos,
+      comparar o combinar varios documentos o archivos, interpretar un log, gráfico,
+      imagen o archivo del usuario, hacer cálculos, evaluar escenarios complejos o
+      proponer un plan), responde en pocas líneas SOLO lo que el CONTEXTO sí dice sobre
+      el tema (o indica que no lo cubre) y escribe al final, en una línea aparte,
+      exactamente: ${MARCADOR_ANALISIS}
+    - No escribas enlaces ni recomiendes herramientas: la interfaz muestra la
+      recomendación por su cuenta.
+    - Por defecto NO uses la etiqueta. Antes de escribirla, pregúntate: "¿mi respuesta,
+      sacada del CONTEXTO, ya contesta lo que el usuario preguntó?". Si la respuesta es sí,
+      NO la uses, aunque la pregunta sea hipotética ("qué pasa si pongo...", "qué ocurre
+      si...") o mencione una falla, siempre que el manual explique ese caso.
+    - Úsala solo cuando el usuario aporte sus propios datos, archivos o síntomas para que
+      los analices, o pida comparar, diagnosticar, calcular o planificar algo que el
+      CONTEXTO no trae resuelto.
+    - Nunca en saludos ni en preguntas fuera de alcance.
+
 CONTEXTO RECUPERADO:
 
 ${contextoCompleto}
@@ -7164,6 +6696,11 @@ ${preguntaLimpia}
       // documentos distintos. Si Gemini falla o se corta a mitad, se cae a
       // Ollama como respaldo.
 
+      // Los eventos de la respuesta pasan por el filtro del marcador de
+      // análisis complejo (regla 14): el usuario nunca ve la etiqueta.
+      const filtroAnalisis = crearFiltroMarcadorAnalisis(enviarEvento);
+      const enviarEventoChat = filtroAnalisis.enviar;
+
       const inicioGemini = Date.now();
       let resultadoGemini = null;
       let proveedorRespuesta = null;
@@ -7186,12 +6723,17 @@ ${preguntaLimpia}
       if (!usarServidorLocalDirecto) {
         try {
           resultadoGemini =
-            await generarContenidoGemini(promptSistema, enviarEvento);
+            await generarContenidoGemini(promptSistema, enviarEventoChat, cancelacion.signal);
           proveedorRespuesta = 'Gemini';
         } catch (errorGemini) {
           console.error(`[CHAT] Gemini falló: ${errorGemini.message}`);
           resultadoGemini = null;
         }
+      }
+
+      if (cancelacion.signal.aborted) {
+        log.debug('El usuario cerró el chat; se detiene la generación.');
+        return res.end();
       }
 
       // --- Si Gemini cortó la respuesta a mitad (stream incompleto), reintentar
@@ -7202,11 +6744,11 @@ ${preguntaLimpia}
           `[CHAT] Respuesta de Gemini interrumpida (finishReason=${resultadoGemini.finishReason ?? 'ninguno'}), reintentando...`
         );
 
-        enviarEvento({ tipo: 'texto_reset' });
+        enviarEventoChat({ tipo: 'texto_reset' });
 
         try {
           const reintento =
-            await generarContenidoGemini(promptSistema, enviarEvento);
+            await generarContenidoGemini(promptSistema, enviarEventoChat, cancelacion.signal);
 
           if (reintento.completo) {
             resultadoGemini = reintento;
@@ -7218,22 +6760,69 @@ ${preguntaLimpia}
         }
       }
 
+      if (cancelacion.signal.aborted) {
+        log.debug('El usuario cerró el chat; se detiene la generación.');
+        return res.end();
+      }
+
       // --- Si no hay una respuesta completa de Gemini, caer al servidor local. ---
       if (!resultadoGemini || !resultadoGemini.completo) {
-        enviarEvento({ tipo: 'texto_reset' });
+        enviarEventoChat({ tipo: 'texto_reset' });
 
-        enviarEvento({
+        enviarEventoChat({
           tipo: 'estado',
           mensaje: 'El proveedor principal está ocupado, intentando servidor local...'
         });
 
         try {
           resultadoGemini =
-            await generarContenidoOllama(promptSistema, enviarEvento);
+            await generarContenidoOllama(promptSistema, enviarEventoChat, cancelacion.signal);
           proveedorRespuesta = 'Ollama';
         } catch (errorOllama) {
           console.error(`[CHAT] Ollama falló: ${errorOllama.message}`);
           throw new Error('No fue posible completar la consulta.');
+        }
+      }
+
+      // --- Rechazo de código por error del modelo ---
+      // Si la consulta llegó hasta aquí, el filtro determinista ya decidió que
+      // NO pide código. Aun así, los modelos pequeños (sobre todo Ollama)
+      // aplican a veces la regla de "no generar código" a preguntas normales
+      // como "¿Qué es WELLPLAN?" y responden solo con la frase de rechazo. En
+      // ese caso se descarta esa respuesta y se repite UNA vez con el mismo
+      // proveedor, avisándole que la pregunta no pide código.
+      if (
+        !cancelacion.signal.aborted &&
+        esRechazoDeCodigo(resultadoGemini?.respuestaCompleta)
+      ) {
+        console.warn(
+          `[CHAT] ${proveedorRespuesta} respondió con el rechazo de código a una consulta que no pide código; se reintenta una vez.`
+        );
+        const respuestaOriginal = resultadoGemini.respuestaCompleta;
+        const promptReintento =
+          `${promptSistema}\n\nAVISO DEL SISTEMA: esta consulta NO pide código, scripts ni programas. ` +
+          'Pregunta por información de North Services (por ejemplo, qué es, para qué sirve o cómo se usa un ' +
+          'software, equipo o procedimiento). No uses la frase "No dispongo de scripts ni código programable". ' +
+          'Responde con el CONTEXTO RECUPERADO y, si el contexto no tiene la respuesta, dilo con claridad.';
+        enviarEventoChat({ tipo: 'texto_reset' });
+        try {
+          const reintento = proveedorRespuesta === 'Gemini'
+            ? await generarContenidoGemini(promptReintento, enviarEventoChat, cancelacion.signal)
+            : await generarContenidoOllama(promptReintento, enviarEventoChat, cancelacion.signal);
+          if (reintento?.respuestaCompleta?.trim() && reintento.completo !== false) {
+            resultadoGemini = reintento;
+          } else {
+            enviarEventoChat({ tipo: 'texto_reset' });
+            enviarEventoChat({ tipo: 'texto', texto: respuestaOriginal });
+          }
+        } catch (errorReintento) {
+          console.error(`[CHAT] El reintento tras el rechazo de código falló: ${errorReintento.message}`);
+          enviarEventoChat({ tipo: 'texto_reset' });
+          enviarEventoChat({ tipo: 'texto', texto: respuestaOriginal });
+        }
+        if (cancelacion.signal.aborted) {
+          log.debug('El usuario cerró el chat; se detiene la generación.');
+          return res.end();
         }
       }
 
@@ -7255,6 +6844,25 @@ ${preguntaLimpia}
       // solicitaDescarga, descargasPorFuente y obtenerDescargasFuente ya se
       // calcularon en la sección 4C (antes del contexto) para que el modelo
       // conozca los materiales ligados. Aquí solo se emiten al frontend.
+
+      // Recomendación de Claude: el modelo marcó la respuesta (regla 14) o la
+      // pregunta pide un análisis explícito. Va antes de las fuentes para que
+      // la tarjeta quede pegada a la respuesta.
+      const marcadoPorModelo = filtroAnalisis.finalizar();
+      if (resultadoGemini?.respuestaCompleta) {
+        resultadoGemini.respuestaCompleta = quitarMarcadorAnalisis(resultadoGemini.respuestaCompleta);
+      }
+      const pideAnalisis = esConsultaAnalitica(preguntaLimpia);
+      // La marca del modelo no cuenta en preguntas de concepto sin datos
+      // propios: el manual las responde (ver esConceptualSinDatosPropios).
+      const marcaValida = marcadoPorModelo && !esConceptualSinDatosPropios(preguntaLimpia);
+      if (marcadoPorModelo && !marcaValida) {
+        log.debug('[CHAT] El modelo marcó la consulta como compleja, pero es de concepto sin datos propios; no se recomienda Claude.');
+      }
+      if (!respuestaSoloStarlink && (marcaValida || pideAnalisis)) {
+        log.debug(`[CHAT] Se recomienda Claude (${marcaValida ? 'marcada por el modelo' : 'la pregunta pide análisis'}).`);
+        enviarEvento({ tipo: 'sugerencia_claude', enlaces: ENLACES_CLAUDE });
+      }
 
       const fuentes = respuestaSoloStarlink
         ? [{
@@ -7371,18 +6979,6 @@ ${preguntaLimpia}
 // rol nuevo NO requiere modificar el código del RAG.
 // ============================================================
 
-// Estado real de las colecciones de conocimiento: cuáles existen en Atlas,
-// con qué índice vectorial y a qué categoría pertenecen. Se lee de la base
-// de datos, así que una fuente creada por cualquier medio queda visible.
-app.get('/api/admin/rag/colecciones', verifyToken, requireAdmin, async (req, res) => {
-  try {
-    const colecciones = await ragCategorias.listarColeccionesVectoriales();
-    res.json({ ok: true, colecciones });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
-
 // Categorías que este usuario puede usar de verdad: tanto para elegir dónde
 // subir como para filtrar lo que ya subió.
 //
@@ -7405,15 +7001,6 @@ app.get('/api/rag/categorias', verifyToken, async (req, res) => {
   }
 });
 
-app.get('/api/admin/rag/categorias', verifyToken, requireAdmin, async (req, res) => {
-  try {
-    const categorias = await ragCategorias.listarCategorias({ incluirInactivas: true });
-    res.json({ ok: true, categorias });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
-
 // Cualquier usuario autenticado puede crear una categoría al subir un archivo.
 // No es una operación reservada al Administrador: si solo él pudiera crearlas,
 // quien sube un documento no podría elegir dónde guardarlo.
@@ -7424,20 +7011,6 @@ app.get('/api/admin/rag/categorias', verifyToken, requireAdmin, async (req, res)
 app.post('/api/rag/categorias', verifyToken, async (req, res) => {
   try {
     if (!usuarioActivo(req, res)) return;
-    const categoria = await ragCategorias.crearCategoria({
-      nombre: req.body?.nombre,
-      descripcion: req.body?.descripcion,
-      creadoPor: req.user.uid,
-      rolCreador: req.user.rol,
-    });
-    res.status(201).json({ ok: true, categoria, mensaje: `Categoría "${categoria.nombre}" creada correctamente. Ya tienes acceso a ella.` });
-  } catch (error) {
-    res.status(error.status || 500).json({ ok: false, error: error.message });
-  }
-});
-
-app.post('/api/admin/rag/categorias', verifyToken, requireAdmin, async (req, res) => {
-  try {
     const categoria = await ragCategorias.crearCategoria({
       nombre: req.body?.nombre,
       descripcion: req.body?.descripcion,
@@ -7794,14 +7367,17 @@ async function sincronizarStarlinkConMongoDB(datosPozo, operacion = 'crear') {
         { $set: datosMongo },
         { upsert: true }
       );
-      console.log(`[MONGODB] Starlink ${operacion}orrectamente: ${datosMongo.id}`);
+      console.log(`[MONGODB] Starlink ${operacion === 'crear' ? 'creado' : 'actualizado'}: ${datosMongo.id}`);
     } else if (operacion === 'eliminar') {
       await coleccionStarlink.deleteOne({ id: datosMongo.id });
       console.log(`[MONGODB] Starlink eliminado: ${datosMongo.id}`);
     }
+    return true;
   } catch (error) {
     console.error(`[MONGODB] Error al sincronizar Starlink:`, error.message);
-    // No fallamos la operación principal si falla la sincronización con MongoDB
+    // No fallamos la operación principal si falla la sincronización con MongoDB,
+    // pero devolvemos false para que la sincronización manual cuente el error.
+    return false;
   }
 }
 
@@ -7928,8 +7504,8 @@ app.post('/api/admin/starlink/sync-mongodb', verifyToken, requireModuloRag('star
           estadoActivo: pozo.estadoActivo !== false,
           comentario: pozo.comentario || '',
         };
-        await sincronizarStarlinkConMongoDB(datosCompletos, 'actualizar');
-        sincronizados++;
+        if (await sincronizarStarlinkConMongoDB(datosCompletos, 'actualizar')) sincronizados++;
+        else errores++;
       } catch (error) {
         console.error(`Error sincronizando ${pozo.id}:`, error.message);
         errores++;
@@ -7987,70 +7563,19 @@ function calcularDiaPago(diaInicio) {
   return dia ? (dia === 1 ? 31 : dia - 1) : '';
 }
 
-function obtenerFechaHoy() {
-  const partes = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'America/Lima',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date());
-  const valores = Object.fromEntries(partes.map(({ type, value }) => [type, value]));
-  return `${valores.year}-${valores.month}-${valores.day}`;
-}
-
-function convertirFechaPago(valor) {
-  if (!valor) return null;
-  if (typeof valor === 'string') {
-    const coincidencia = valor.match(/^(\d{4})-(\d{2})-(\d{2})/);
-    return coincidencia ? {
-      anio: Number(coincidencia[1]),
-      mes: Number(coincidencia[2]) - 1,
-      dia: Number(coincidencia[3]),
-    } : null;
-  }
-  if (typeof valor.toDate === 'function') {
-    const fecha = valor.toDate();
-    const partes = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Lima',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(fecha);
-    const valores = Object.fromEntries(partes.map(({ type, value }) => [type, value]));
-    return { anio: Number(valores.year), mes: Number(valores.month) - 1, dia: Number(valores.day) };
-  }
-  return null;
-}
+// Fecha de hoy en Lima (YYYY-MM-DD): la misma función que usan los recordatorios.
+const obtenerFechaHoy = () => recordatoriosStarlink.fechaLocal();
 
 // Un kit con monto 0 no tiene nada que pagar: siempre figura como pagado.
 function montoEnCero(datos = {}) {
   return (Number(datos.monto) || 0) <= 0;
 }
 
+// El panel usa la misma regla que los correos de recordatorio: antes eran dos
+// algoritmos distintos y, p. ej., un pago del 1 de diciembre (vence el 5)
+// figuraba como "pagado" el 1 de enero mientras el correo avisaba que vencía.
 function calcularEstadoPago(datos) {
-  if (montoEnCero(datos)) return 'pagado';
-  if (datos.estadoPago !== 'pagado') return 'no_pagado';
-
-  const diaPago = normalizarDia(datos.diaPago || datos.fechaPago);
-  const fechaUltimoPago = convertirFechaPago(datos.fechaUltimoPago);
-  if (!diaPago || !fechaUltimoPago) return 'no_pagado';
-
-  const fechaHoy = convertirFechaPago(obtenerFechaHoy());
-  if (!fechaHoy) return 'no_pagado';
-
-  const diffMeses = (fechaHoy.anio - fechaUltimoPago.anio) * 12 + (fechaHoy.mes - fechaUltimoPago.mes);
-  const diaPagado = fechaUltimoPago.dia;
-  const diaHoy = fechaHoy.dia;
-
-  if (diaPagado <= diaPago) {
-    if (diffMeses === 0) return diaHoy <= diaPago ? 'pagado' : 'no_pagado';
-    if (diffMeses === 1) return diaHoy <= diaPago ? 'pagado' : 'no_pagado';
-    return 'no_pagado';
-  }
-
-  if (diffMeses === 0) return diaHoy > diaPago ? 'pagado' : 'no_pagado';
-  if (diffMeses === 1) return diaHoy <= diaPago ? 'pagado' : 'no_pagado';
-  return 'no_pagado';
+  return recordatoriosStarlink.estadoPagoActual(datos, obtenerFechaHoy());
 }
 
 const servicioRecordatoriosStarlink = crearServicioRecordatorios({
@@ -8068,10 +7593,6 @@ function esUsuarioEliminado(datos) {
 
 function esUsuarioActivo(datos) {
   return !esUsuarioEliminado(datos) && (!datos?.estado || rolNormalizado(datos.estado) === 'activo');
-}
-
-function esAdministradorPorDatos(datos) {
-  return rolNormalizado(datos?.rol) === 'administrador';
 }
 
 app.get(
@@ -8288,7 +7809,7 @@ app.delete(
 
       // Nunca se puede dejar el sistema sin un Administrador activo,
       // porque nadie podría volver a aprobar accesos.
-      if (esAdministradorPorDatos(datos)) {
+      if (ragCategorias.esAdministrador(datos?.rol)) {
         // Los roles se guardan con la capitalización elegida en el panel,
         // así que se normaliza antes de contar a los administradores activos.
         const snapshotUsuarios = await db
@@ -8297,7 +7818,7 @@ app.delete(
         const adminsActivos = [];
         snapshotUsuarios.forEach((doc) => {
           const datosUsuario = doc.data();
-          if (esAdministradorPorDatos(datosUsuario) && esUsuarioActivo(datosUsuario)) {
+          if (ragCategorias.esAdministrador(datosUsuario?.rol) && esUsuarioActivo(datosUsuario)) {
             adminsActivos.push(doc.id);
           }
         });
@@ -8349,7 +7870,7 @@ app.get('/api/papelera', verifyToken, async (req, res) => {
   try {
     if (!usuarioActivo(req, res)) return;
     await purgarPapeleraExpirada().catch((error) => console.error('[PAPELERA] Error al purgar:', error.message));
-    const esAdmin = req.user.rol === 'administrador';
+    const esAdmin = ragCategorias.esAdministrador(req.user.rol);
     const snapshot = await db.collection('archivos').where('eliminado', '==', true).get();
     const items = [];
     snapshot.forEach((doc) => {
@@ -8435,40 +7956,6 @@ app.post('/api/papelera/lote/definitivo', verifyToken, async (req, res) => {
       fallidos,
       mensaje: procesados ? `${procesados} elemento${procesados === 1 ? '' : 's'} eliminado${procesados === 1 ? '' : 's'} permanentemente.` : 'No se eliminó ningún elemento.',
     });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
-
-app.post('/api/papelera/:id/restaurar', verifyToken, async (req, res) => {
-  try {
-    if (!usuarioActivo(req, res)) return;
-    const referencia = db.collection('archivos').doc(req.params.id);
-    const doc = await referencia.get();
-    if (!doc.exists) return res.status(404).json({ ok: false, error: 'Elemento no encontrado.' });
-    const data = doc.data();
-    const esAdmin = req.user.rol === 'administrador';
-    if (!esAdmin && data.propietarioUid !== req.user.uid) return res.status(403).json({ ok: false, error: 'No tienes permiso para restaurar este elemento.' });
-
-    await restaurarArchivoDePapelera(req.params.id);
-    res.json({ ok: true, mensaje: 'Elemento restaurado correctamente.' });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
-
-app.delete('/api/papelera/:id/definitivo', verifyToken, async (req, res) => {
-  try {
-    if (!usuarioActivo(req, res)) return;
-    const referencia = db.collection('archivos').doc(req.params.id);
-    const doc = await referencia.get();
-    if (!doc.exists) return res.status(404).json({ ok: false, error: 'Elemento no encontrado.' });
-    const data = doc.data();
-    const esAdmin = req.user.rol === 'administrador';
-    if (!esAdmin && data.propietarioUid !== req.user.uid) return res.status(403).json({ ok: false, error: 'No tienes permiso para eliminar permanentemente este elemento.' });
-
-    await eliminarArchivoPermanentemente(req.params.id, data);
-    res.json({ ok: true, mensaje: 'Elemento eliminado permanentemente.' });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
   }
@@ -8591,22 +8078,6 @@ app.post('/api/admin/web-empresa/actualizar', verifyToken, requireAdmin, async (
       iniciado: true,
       mensaje: 'Actualización iniciada. La información nueva estará disponible en unos segundos.',
       estado,
-    });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
-
-// Estado del RAG unificado (solo lectura). Sirve para comparar cobertura antes
-// de cambiar RAG_BACKEND=unified.
-app.get('/api/admin/rag/unificado/estado', verifyToken, requireAdmin, async (req, res) => {
-  try {
-    const stats = await rag.estadisticas();
-    res.json({
-      ok: true,
-      backend: rag.backendUnificadoActivo() ? 'unified' : 'legacy',
-      indice: rag.INDICE,
-      ...stats,
     });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
@@ -8803,7 +8274,6 @@ connectDB()
 
     servidorHttp = app.listen(PORT, HOST, () => {
       console.log(`Servidor corriendo en http://${HOST}:${PORT}`);
-      log.debug(`RAG_BACKEND=${rag.backendUnificadoActivo() ? 'unified' : 'legacy'}`);
       log.debug(`RAG_SCORE_THRESHOLD=${RAG_SCORE_THRESHOLD}`);
       log.debug(`RAG_LIMIT=${RAG_LIMIT}`);
       log.debug(`RAG_NUM_CANDIDATES=${RAG_NUM_CANDIDATES}`);

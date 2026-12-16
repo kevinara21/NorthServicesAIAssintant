@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { FiAlertTriangle, FiCheckSquare, FiFile, FiLock, FiRefreshCw, FiSearch, FiSquare, FiTrash2, FiX } from 'react-icons/fi';
-import { apiFetch } from '../services/api';
+import { apiJson } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
 import OilLoader from '../components/common/OilLoader';
 
@@ -67,9 +67,7 @@ export default function Papelera({ token, usuario }) {
   const cargarPapelera = async () => {
     setCargando(true);
     try {
-      const res = await apiFetch('/api/papelera', { headers: { Authorization: `Bearer ${token}` } });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'No se pudo cargar la papelera.');
+      const data = await apiJson('/api/papelera', { token, mensajeError: 'No se pudo cargar la papelera.' });
       setItems(data.items || []);
       setDiasRetencion(data.diasRetencion || 30);
       setAhora(Date.now());
@@ -80,10 +78,17 @@ export default function Papelera({ token, usuario }) {
 
   useEffect(() => { cargarPapelera(); }, []);
 
+  // Los segundos solo se muestran cuando a un elemento le queda menos de un
+  // día; si no, basta refrescar cada minuto (antes toda la lista se
+  // redibujaba cada segundo).
+  const hayConSegundos = items.some((item) => {
+    const inicio = parseFecha(item.eliminadoEn);
+    return inicio && inicio.getTime() + diasRetencion * MS_POR_DIA - ahora < MS_POR_DIA;
+  });
   useEffect(() => {
-    const temporizador = setInterval(() => setAhora(Date.now()), 1000);
+    const temporizador = setInterval(() => setAhora(Date.now()), hayConSegundos ? 1000 : 60 * 1000);
     return () => clearInterval(temporizador);
-  }, []);
+  }, [hayConSegundos]);
 
   const itemsFiltrados = useMemo(() => {
     const termino = busqueda.trim().toLowerCase();
@@ -145,13 +150,7 @@ const restaurar = async (lista) => {
     { titulo: 'Restauración en curso' }
   );
   try {
-    const res = await apiFetch('/api/papelera/lote/restaurar', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: restaurables }),
-    });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'No se pudo restaurar.');
+    const data = await apiJson('/api/papelera/lote/restaurar', { method: 'POST', token, cuerpo: { ids: restaurables }, mensajeError: 'No se pudo restaurar.' });
       setItems((actual) => actual.filter((item) => !restaurables.includes(item.id)));
       setIdsSeleccionados((actual) => actual.filter((id) => !restaurables.includes(id)));
       notificarExito(`${data.procesados} elemento${data.procesados === 1 ? '' : 's'} restaurado${data.procesados === 1 ? '' : 's'}. La información vuelve a estar disponible para el asistente IA.`, { titulo: 'Restaurado' });
@@ -174,13 +173,7 @@ const eliminarDefinitivo = async (lista) => {
     { titulo: 'Eliminación en curso' }
   );
   try {
-    const res = await apiFetch('/api/papelera/lote/definitivo', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'No se pudo eliminar.');
+    const data = await apiJson('/api/papelera/lote/definitivo', { method: 'POST', token, cuerpo: { ids }, mensajeError: 'No se pudo eliminar.' });
     setItems((actual) => actual.filter((item) => !ids.includes(item.id)));
     setIdsSeleccionados((actual) => actual.filter((id) => !ids.includes(id)));
     notificarExito(data.mensaje, { titulo: 'Eliminado permanentemente' });

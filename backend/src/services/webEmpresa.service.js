@@ -16,6 +16,7 @@
  */
 
 const crypto = require('node:crypto');
+const { similitudCoseno } = require('../utils/texto');
 const log = require('../utils/logger');
 const { getDB } = require('../db/mongodb');
 const rag = require('./rag.service');
@@ -368,22 +369,6 @@ function estaActualizando() {
 // BÚSQUEDA
 // ============================================================
 
-function similitudCoseno(a, b) {
-  let dot = 0;
-  let normaA = 0;
-  let normaB = 0;
-  const largo = Math.min(a.length, b.length);
-
-  for (let i = 0; i < largo; i += 1) {
-    dot += a[i] * b[i];
-    normaA += a[i] * a[i];
-    normaB += b[i] * b[i];
-  }
-
-  if (!normaA || !normaB) return 0;
-  return dot / (Math.sqrt(normaA) * Math.sqrt(normaB));
-}
-
 // Respaldo para cuando Atlas no tiene (todavía) el índice vectorial: se
 // recorren solo los fragmentos de la web y se compara en memoria. Es una
 // fuente pequeña, así que esta salida no deja al asistente sin ella.
@@ -546,7 +531,6 @@ async function obtenerEstado() {
 }
 
 module.exports = {
-  ORIGEN,
   BASE_URL,
   UMBRAL_RELEVANCIA,
   actualizarInformacionWeb,
@@ -557,8 +541,5 @@ module.exports = {
   estaHabilitada,
   guardarHabilitada,
   // Se exportan para poder probarlas sin rastrear la web entera.
-  htmlAPlainText,
   dividirTextoEnBloques,
-  extraerEnlaces,
-  extraerTitulo,
 };

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FiArrowDownRight, FiArrowUpRight, FiChevronRight, FiMinus, FiThumbsDown, FiThumbsUp } from 'react-icons/fi';
+import { FiArrowDownRight, FiArrowUpRight, FiMinus, FiThumbsDown, FiThumbsUp } from 'react-icons/fi';
 import { apiFetch } from '../services/api';
 
 // Tarjeta del menú principal con la calidad de las respuestas del asistente:
@@ -24,7 +24,7 @@ function Tendencia({ actual, anterior }) {
   );
 }
 
-export default function CalidadAsistente({ token, onVerDetalle }) {
+export default function CalidadAsistente({ token }) {
   const [datos, setDatos] = useState(null);
 
   useEffect(() => {
@@ -77,14 +77,5 @@ export default function CalidadAsistente({ token, onVerDetalle }) {
     </>
   );
 
-  // El Administrador puede ir directo al detalle en Auditoría.
-  if (onVerDetalle) {
-    return (
-      <button type="button" className="calidad-asistente calidad-asistente--enlace" onClick={onVerDetalle} title="Ver el detalle en Auditoría">
-        {contenido}
-        <FiChevronRight aria-hidden="true" className="calidad-asistente__flecha" />
-      </button>
-    );
-  }
   return <div className="calidad-asistente">{contenido}</div>;
 }

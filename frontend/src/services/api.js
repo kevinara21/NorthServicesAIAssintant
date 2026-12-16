@@ -20,8 +20,18 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiJson(ruta, opciones = {}) {
-  const respuesta = await apiFetch(ruta, opciones);
+// Petición JSON con el manejo de errores de toda la app.
+//  - token: añade la cabecera Authorization.
+//  - cuerpo: objeto que se envía como JSON (pone el Content-Type).
+//  - mensajeError: texto si el backend no envía `error`.
+export async function apiJson(ruta, { token, cuerpo, mensajeError, ...opciones } = {}) {
+  const headers = { ...(opciones.headers || {}) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (cuerpo !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    opciones.body = JSON.stringify(cuerpo);
+  }
+  const respuesta = await apiFetch(ruta, { ...opciones, headers });
   const texto = await respuesta.text();
 
   let data;
@@ -35,7 +45,7 @@ export async function apiJson(ruta, opciones = {}) {
   }
 
   if (!respuesta.ok || data.ok === false) {
-    throw new ApiError(data.error || 'No se pudo completar la operación.', {
+    throw new ApiError(data.error || mensajeError || 'No se pudo completar la operación.', {
       status: respuesta.status,
       data,
     });
