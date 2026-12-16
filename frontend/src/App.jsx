@@ -3,6 +3,7 @@ import { NotificationProvider, useNotification } from './context/NotificationCon
 import OilLoader from './components/common/OilLoader';
 import ModalInactividad from './components/common/ModalInactividad';
 import useSesionSegura from './hooks/useSesionSegura';
+import useConexion from './hooks/useConexion';
 import { apiFetch, API_URL } from './services/api';
 
 const Login = lazy(() => import('./pages/Login'));
@@ -16,7 +17,9 @@ function AppContent() {
   const [usuario, setUsuario] = useState(null);
   const [token, setToken] = useState(null);
   const [cargando, setCargando] = useState(true);
-  const [enLinea, setEnLinea] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
+  const conexion = useConexion();
+  const conexionAnterior = useRef(conexion);
+  const [conexionRestablecida, setConexionRestablecida] = useState(false);
   const [inicioSesion, setInicioSesion] = useState(null);
   const [notificacionesVivas, setNotificacionesVivas] = useState(() => {
     try { return JSON.parse(sessionStorage.getItem('north_ai_notifications') || '[]'); } catch { return []; }
@@ -78,17 +81,19 @@ function AppContent() {
     };
   }, []);
 
-  // Detector de conexión a Internet (2A)
+  // Detector de conexión a Internet (2A): al volver la conexión se muestra
+  // una franja verde durante 3 segundos.
   useEffect(() => {
-    const conectar = () => setEnLinea(true);
-    const desconectar = () => setEnLinea(false);
-    window.addEventListener('online', conectar);
-    window.addEventListener('offline', desconectar);
-    return () => {
-      window.removeEventListener('online', conectar);
-      window.removeEventListener('offline', desconectar);
-    };
-  }, []);
+    const volvio = conexionAnterior.current !== 'ok' && conexion === 'ok';
+    conexionAnterior.current = conexion;
+    if (!volvio) {
+      if (conexion !== 'ok') setConexionRestablecida(false);
+      return undefined;
+    }
+    setConexionRestablecida(true);
+    const temporizador = setTimeout(() => setConexionRestablecida(false), 3000);
+    return () => clearTimeout(temporizador);
+  }, [conexion]);
 
   // Protección contra recargas múltiples sospechosas.
   //
@@ -247,9 +252,16 @@ function AppContent() {
 
   return (
     <div>
-      {!enLinea && (
+      {conexion !== 'ok' && (
         <div className="banner-sin-conexion" role="status">
-          Sin conexión a Internet. Las funciones de consulta y descarga están pausadas.
+          {conexion === 'sin_servidor'
+            ? 'Sin conexión con el servidor de la plataforma. Revisa tu red Wi-Fi o tu conexión.'
+            : 'Sin conexión a Internet. Las funciones de consulta y descarga están pausadas.'}
+        </div>
+      )}
+      {conexion === 'ok' && conexionRestablecida && (
+        <div className="banner-sin-conexion banner-sin-conexion--ok" role="status">
+          Conexión restablecida. Ya puedes consultar y descargar.
         </div>
       )}
       {!usuario ? (

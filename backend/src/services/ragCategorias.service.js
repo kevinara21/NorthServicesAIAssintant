@@ -1064,6 +1064,19 @@ async function obtenerRolesConConteo() {
   return { roles, conteoPorClave, nombrePorClave };
 }
 
+// Nombre del rol tal como lo ven los usuarios (el que muestra la barra
+// lateral, p. ej. "Ingeniero MWD") a partir de su clave ("ingeniero_mwd").
+async function nombreVisibleRol(rol) {
+  const clave = normalizarClave(rol);
+  try {
+    const { nombrePorClave } = await obtenerRolesConConteo();
+    if (nombrePorClave.has(clave)) return nombrePorClave.get(clave);
+  } catch {
+    // Si no se puede leer Firestore se arma un nombre legible desde la clave.
+  }
+  return clave.split('_').filter(Boolean).map((parte) => parte.charAt(0).toUpperCase() + parte.slice(1)).join(' ') || String(rol || '');
+}
+
 async function obtenerMatrizPermisos() {
   const [categoriasBase, infoRoles, indices] = await Promise.all([
     listarCategorias({ incluirInactivas: true }),
@@ -1297,6 +1310,7 @@ module.exports = {
   listarColeccionesVectoriales,
   listarRolesExistentes,
   normalizarClave,
+  nombreVisibleRol,
   obtenerCategoria,
   obtenerFuentesPermitidas,
   otorgarCategoriaARol,

@@ -9,7 +9,8 @@ import {
 } from 'react-icons/fi';
 
 function ToastItem({ notificacion, onCerrar }) {
-  const { id, mensaje, titulo, tipo, duracion } = notificacion;
+  const { id, mensaje, titulo, tipo, duracion, progreso, alCerrar } = notificacion;
+  const conAvance = tipo === 'proceso' && typeof progreso === 'number';
   const [saliendo, setSaliendo] = useState(false);
   const [pausado, setPausado] = useState(false);
   const [tiempoRestante, setTiempoRestante] = useState(duracion);
@@ -17,6 +18,7 @@ function ToastItem({ notificacion, onCerrar }) {
   const timerRef = useRef(null);
 
   const iniciarCierre = () => {
+    if (alCerrar) alCerrar();
     setSaliendo(true);
     setTimeout(() => {
       onCerrar(id);
@@ -103,11 +105,27 @@ function ToastItem({ notificacion, onCerrar }) {
       <button
         type="button"
         className="toast-close-btn"
-        aria-label="Cerrar notificación"
+        aria-label={alCerrar ? 'Cancelar' : 'Cerrar notificación'}
+        title={alCerrar ? 'Cancelar' : undefined}
         onClick={iniciarCierre}
       >
         <FiX aria-hidden="true" />
       </button>
+
+      {conAvance && (
+        <div
+          className="toast-progress-track toast-progress-track--avance"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(progreso)}
+        >
+          <div
+            className="toast-progress-bar toast-progress-bar--avance"
+            style={{ width: `${Math.min(100, Math.max(0, progreso))}%` }}
+          />
+        </div>
+      )}
 
       {duracion > 0 && (
         <div className="toast-progress-track">

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { FiBookOpen, FiBox, FiCheckCircle, FiClock, FiEdit, FiLayers, FiSearch, FiTrash2, FiUploadCloud } from 'react-icons/fi';
 import { apiFetch } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
+import useDescarga from '../hooks/useDescarga';
 import OilLoader from './common/OilLoader';
 
 function formatearFecha(valor) {
@@ -41,6 +42,7 @@ export default function Recursos({ token, uid, esAdministrador }) {
   const [nuevaVersion, setNuevaVersion] = useState({ version: '', descripcion: '', zip: null, pdf: null });
   const [subiendoVersion, setSubiendoVersion] = useState(false);
   const { notificarError, notificarExito } = useNotification();
+  const descargarArchivo = useDescarga();
 
   const puedeEliminar = (recurso) => esAdministrador || Boolean(uid && recurso.propietarioUid === uid);
 
@@ -64,18 +66,11 @@ export default function Recursos({ token, uid, esAdministrador }) {
       .filter(Boolean).some((valor) => valor.toLowerCase().includes(termino)));
   }, [busqueda, recursos]);
 
-  const descargar = async (recurso, tipo) => {
-    try {
-      const respuesta = await apiFetch(`/api/recursos/${recurso.id}/${tipo}/download`, { headers: { Authorization: `Bearer ${token}` } });
-      if (!respuesta.ok) throw new Error((await respuesta.json()).error || 'No se pudo descargar el recurso.');
-      const url = URL.createObjectURL(await respuesta.blob());
-      const enlace = document.createElement('a');
-      enlace.href = url;
-      enlace.download = tipo === 'manual' ? recurso.manual?.nombreArchivo : recurso.software?.nombreArchivo;
-      enlace.click();
-      URL.revokeObjectURL(url);
-    } catch (error) { notificarError(error.message, { titulo: 'Error de descarga' }); }
-  };
+  const descargar = (recurso, tipo) => descargarArchivo({
+    ruta: `/api/recursos/${recurso.id}/${tipo}/download`,
+    token,
+    nombre: (tipo === 'manual' ? recurso.manual?.nombreArchivo : recurso.software?.nombreArchivo) || recurso.nombre,
+  });
 
   const eliminar = async (recurso) => {
     setConfirmacion({
@@ -315,11 +310,11 @@ export default function Recursos({ token, uid, esAdministrador }) {
                   {versiones.map((version) => {
                     const activa = version.activo || version.id === versionesModal.versionActivaId;
                     return <div key={version.id} style={{ border: `1px solid ${activa ? 'rgba(37,99,235,0.35)' : 'var(--color-border)'}`, borderRadius: 10, padding: 12, background: activa ? 'rgba(37,99,235,0.04)' : 'transparent' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
                         <div>
                           <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--color-text-main)' }}>
                             {version.version || 'Sin versión'}
-                            {activa && <span style={{ fontSize: 11, background: 'rgba(37,99,235,0.12)', color: 'var(--color-primary)', padding: '2px 8px', borderRadius: 999 }}>Activa</span>}
+                            {activa && <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--color-success-text)' }}>Activa</span>}
                           </div>
                           <div style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 4, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
                             <span><FiClock style={{ verticalAlign: 'middle' }} /> {formatearFecha(version.fechaPublicacion)}</span>

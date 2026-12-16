@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FiCheck, FiCheckCircle, FiCheckSquare, FiChevronDown, FiClock, FiDownload, FiFile, FiFilter, FiLayers, FiPaperclip, FiPlus, FiRefreshCw, FiSearch, FiSquare, FiTrash2, FiUploadCloud, FiX } from 'react-icons/fi';
 import { apiFetch } from '../services/api';
 import { useNotification } from '../context/NotificationContext';
+import useDescarga from '../hooks/useDescarga';
 import OilLoader from './common/OilLoader';
 
 const DB_BORRADORES = 'north-services-borradores';
@@ -82,6 +83,7 @@ export default function Archivos({ token, usuario }) {
   const [cargando, setCargando] = useState(false);
   const [cargandoInicial, setCargandoInicial] = useState(true);
   const { notificarError, notificarExito, notificarInfo, notificarProceso, actualizarNotificacion, eliminarNotificacion } = useNotification();
+  const descargarArchivo = useDescarga();
   const esAdministrador = usuario?.rol?.toLowerCase() === 'administrador';
   const [confirmacion, setConfirmacion] = useState({ visible: false, titulo: '', mensaje: '', etiqueta: 'Enviar a papelera', onConfirm: null });
   const [modalSubirAbierto, setModalSubirAbierto] = useState(false);
@@ -444,14 +446,11 @@ const respuesta = await apiFetch('/api/rag/categorias', {
     }
   };
 
-  const descargar = async (item) => {
-    try {
-      const respuesta = await apiFetch(`/api/archivos/${item.id}/download`, { headers: { Authorization: `Bearer ${token}` } });
-      if (!respuesta.ok) throw new Error((await respuesta.json()).error || 'No se pudo descargar el archivo.');
-      const url = URL.createObjectURL(await respuesta.blob());
-      const enlace = document.createElement('a'); enlace.href = url; enlace.download = item.nombreArchivo; enlace.click(); URL.revokeObjectURL(url);
-    } catch (error) { notificarError(error.message, { titulo: 'Error de descarga' }); }
-  };
+  const descargar = (item) => descargarArchivo({
+    ruta: `/api/archivos/${item.id}/download`,
+    token,
+    nombre: item.nombreArchivo || item.nombre,
+  });
 
   const confirmarActualizacion = (item, archivoNuevo) => {
     setConfirmacion({
@@ -935,11 +934,11 @@ const respuesta = await apiFetch('/api/rag/categorias', {
                     {versionesArchivo.map((version) => {
                       const activa = version.activo;
                       return <div key={version.id} style={{ border: `1px solid ${activa ? 'rgba(37,99,235,0.35)' : 'var(--color-border)'}`, borderRadius: 10, padding: 12, background: activa ? 'rgba(37,99,235,0.04)' : 'transparent' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
                           <div>
                             <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, color: 'var(--color-text-main)' }}>
                               {version.nombreArchivo || 'Archivo'}
-                              {activa && <span style={{ fontSize: 11, background: 'rgba(37,99,235,0.12)', color: 'var(--color-primary)', padding: '2px 8px', borderRadius: 999 }}>Activa</span>}
+                              {activa && <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--color-success-text)' }}>Activa</span>}
                             </div>
                             <div style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 4, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
                               <span><FiClock style={{ verticalAlign: 'middle' }} /> {formatearFechaVersion(version.fechaCreacion)}</span>

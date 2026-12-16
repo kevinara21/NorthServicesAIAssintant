@@ -21,6 +21,8 @@ const ragCategorias = require('./services/ragCategorias.service');
 const rag = require('./services/rag.service');
 const webEmpresa = require('./services/webEmpresa.service');
 const auditoria = require('./services/auditoria.service');
+const reportesAuditoria = require('./services/reportes-auditoria.service');
+const sugerencias = require('./services/sugerencias.service');
 const {
   prepararContenidoIndexable,
   prepararFragmentos,
@@ -82,6 +84,9 @@ app.use(cors({
     }
     return callback(new Error('Origen no permitido por CORS.'));
   },
+  // X-Consulta-Id: el chat lo usa para valorar cada respuesta.
+  // Content-Disposition: nombre de los reportes descargados.
+  exposedHeaders: ['X-Consulta-Id', 'Content-Disposition'],
 }));
 app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || '2mb' }));
 
@@ -100,6 +105,40 @@ app.use('/api/chat', crearLimitador({
   maximo: Number(process.env.RATE_LIMIT_CHAT || 30),
   mensaje: 'Demasiadas consultas seguidas. Espera un momento.',
 }));
+// ============================================================
+// ESTADO DE LA CONEXIÓN A INTERNET
+// ============================================================
+// El navegador no siempre detecta que se cortó Internet (por ejemplo, en
+// Windows con adaptadores virtuales de WSL o Hyper-V "conectados"), y la app
+// sigue viendo al backend en la red local. Por eso el frontend consulta esta
+// ruta: el servidor comprueba si llega a la API de Gemini, que es lo que
+// necesitan las consultas. Va antes del limitador general porque el
+// frontend la consulta cada pocos segundos y no lleva datos del usuario.
+const URL_PRUEBA_INTERNET = 'https://generativelanguage.googleapis.com/';
+const CACHE_CONEXION_MS = 5000;
+let estadoConexion = { internet: true, revisadoEn: 0 };
+let revisionConexion = null;
+
+async function comprobarInternet() {
+  if (Date.now() - estadoConexion.revisadoEn < CACHE_CONEXION_MS) return estadoConexion.internet;
+  if (!revisionConexion) {
+    revisionConexion = fetch(URL_PRUEBA_INTERNET, { method: 'HEAD', signal: AbortSignal.timeout(3500) })
+      .then(() => true) // Cualquier respuesta HTTP (incluso 404) significa que hay salida a Internet.
+      .catch(() => false)
+      .then((internet) => {
+        estadoConexion = { internet, revisadoEn: Date.now() };
+        revisionConexion = null;
+        return internet;
+      });
+  }
+  return revisionConexion;
+}
+
+app.get('/api/conexion', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, internet: await comprobarInternet() });
+});
+
 app.use('/api', crearLimitador({
   ventanaMs: 60 * 1000,
   maximo: Number(process.env.RATE_LIMIT_API || 300),
@@ -3690,7 +3729,10 @@ const clientesEventos = new Map();
 //   categoría se ven para todos, igual que en el listado).
 // Sin restricción, el evento llega a todos. Se cachea por rol dentro de un
 // mismo envío para no consultar los permisos una vez por conexión.
-async function rolPuedeRecibirEvento(rol, { modulo, categoriaId } = {}, cache) {
+async function rolPuedeRecibirEvento(rol, { modulo, categoriaId, rol: soloRol } = {}, cache) {
+  // Avisos dirigidos a un rol (por ejemplo, el cambio de sus permisos): solo
+  // los reciben ese rol y los administradores.
+  if (soloRol) return ragCategorias.esAdministrador(rol) || ragCategorias.normalizarClave(rol) === soloRol;
   if (!modulo && !categoriaId) return true;
   if (ragCategorias.esAdministrador(rol)) return true;
   const clave = rol || '';
@@ -7454,6 +7496,50 @@ app.get('/api/admin/rag/permisos', verifyToken, requireAdmin, async (req, res) =
   }
 });
 
+// Qué cambió entre la configuración anterior y la nueva de un rol, para que la
+// notificación diga qué ganó o perdió y "Ver cambios" lleve al módulo afectado.
+const NOMBRES_MODULOS = { starlink: 'Starlink', software_y_manuales: 'Software y manuales' };
+
+async function describirCambiosPermisos(anterior, nuevo) {
+  const modulosAgregados = Object.keys(NOMBRES_MODULOS).filter((m) => !anterior.modulos?.[m] && nuevo.modulos?.[m]);
+  const modulosQuitados = Object.keys(NOMBRES_MODULOS).filter((m) => anterior.modulos?.[m] && !nuevo.modulos?.[m]);
+  const antes = new Set(anterior.categorias || []);
+  const despues = new Set(nuevo.categorias || []);
+  const categoriasAgregadas = [...despues].filter((id) => !antes.has(id));
+  const categoriasQuitadas = [...antes].filter((id) => !despues.has(id));
+
+  let nombres = new Map();
+  if (categoriasAgregadas.length || categoriasQuitadas.length) {
+    try {
+      const categorias = await ragCategorias.listarCategorias({ incluirInactivas: true });
+      nombres = new Map(categorias.map((categoria) => [categoria.id, categoria.nombre || categoria.id]));
+    } catch {
+      // Sin nombres, el resumen cuenta las categorías.
+    }
+  }
+  const listaCategorias = (ids) => (ids.length === 1 && nombres.has(ids[0])
+    ? `la categoría "${nombres.get(ids[0])}"`
+    : `${ids.length} categorías de documentos`);
+  const unir = (partes) => (partes.length > 1 ? `${partes.slice(0, -1).join(', ')} y ${partes.at(-1)}` : partes[0]);
+
+  const gana = [...modulosAgregados.map((m) => NOMBRES_MODULOS[m]), ...(categoriasAgregadas.length ? [listaCategorias(categoriasAgregadas)] : [])];
+  const pierde = [...modulosQuitados.map((m) => NOMBRES_MODULOS[m]), ...(categoriasQuitadas.length ? [listaCategorias(categoriasQuitadas)] : [])];
+  const resumen = [
+    gana.length ? `ahora tiene acceso a ${unir(gana)}` : '',
+    pierde.length ? `ya no tiene acceso a ${unir(pierde)}` : '',
+  ].filter(Boolean).join('; ');
+
+  return {
+    resumen,
+    detalle: {
+      modulosAgregados,
+      modulosQuitados,
+      categoriasAgregadas: categoriasAgregadas.length,
+      categoriasQuitadas: categoriasQuitadas.length,
+    },
+  };
+}
+
 app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, res) => {
   try {
     const rol = req.params.rol;
@@ -7466,7 +7552,7 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
       });
       emitirEventoSistema({
         tipo: 'rol_actualizado',
-        mensaje: `Se actualizaron los permisos del rol "${rol}". Actualiza la página para ver los cambios.`,
+        mensaje: `Se actualizaron los permisos del rol "${await ragCategorias.nombreVisibleRol(rol)}".`,
         entidad: 'rol',
         entidadId: rol,
         actorUid: req.user.uid,
@@ -7479,6 +7565,7 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
       });
     }
 
+    const anterior = await ragCategorias.obtenerPermisosRol(rol);
     const guardado = await ragCategorias.guardarPermisosRol(rol, {
       categorias: Array.isArray(req.body?.categorias) ? req.body.categorias : [],
       modulos: {
@@ -7486,13 +7573,17 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
         software_y_manuales: req.body?.modulos?.software_y_manuales === true,
       },
     });
+    const cambios = await describirCambiosPermisos(anterior, guardado);
+    const nombreRol = await ragCategorias.nombreVisibleRol(rol);
     emitirEventoSistema({
       tipo: 'rol_actualizado',
-      mensaje: `Se actualizaron los permisos del rol "${rol}". Actualiza la página para ver los cambios.`,
+      mensaje: cambios.resumen
+        ? `Se actualizaron los permisos del rol "${nombreRol}": ${cambios.resumen}.`
+        : `Se actualizaron los permisos del rol "${nombreRol}".`,
       entidad: 'rol',
-      entidadId: rol,
+      entidadId: guardado.rol,
       actorUid: req.user.uid,
-    });
+    }, { rol: guardado.rol });
     res.json({
       ok: true,
       rol: guardado.rol,
@@ -8542,15 +8633,140 @@ app.get('/api/admin/auditoria/resumen', verifyToken, requireAdmin, async (req, r
   }
 });
 
-app.get('/api/admin/auditoria/exportar', verifyToken, requireAdmin, async (req, res) => {
+// Valoración útil / no útil de una respuesta del asistente. Cualquier usuario con
+// sesión puede votar; el voto es anónimo y se puede cambiar o quitar (null).
+// Va fuera de /api/chat para no gastar el límite de consultas por minuto.
+const ERRORES_VALORACION = {
+  id: [400, 'Identificador de consulta no válido.'],
+  valor: [400, 'La valoración debe ser like, dislike o null.'],
+  antigua: [410, 'Esta respuesta ya no se puede valorar.'],
+  no_existe: [404, 'No se encontró la consulta.'],
+};
+
+// ---------- Buzón anónimo de sugerencias ----------
+// Las imágenes llegan en memoria (multipart) y se guardan en MongoDB junto a
+// la sugerencia. No se registra quién la envió.
+const subirImagenesSugerencia = multer({
+  storage: multer.memoryStorage(),
+  limits: { files: sugerencias.MAX_IMAGENES, fileSize: sugerencias.MAX_BYTES_IMAGEN, fields: 10, fieldSize: 16 * 1024 },
+}).array('imagenes', sugerencias.MAX_IMAGENES);
+
+function recibirImagenesSugerencia(req, res, next) {
+  subirImagenesSugerencia(req, res, (error) => {
+    if (!error) return next();
+    const mensajes = {
+      LIMIT_FILE_SIZE: 'Cada imagen debe pesar menos de 2 MB.',
+      LIMIT_FILE_COUNT: `Puedes adjuntar hasta ${sugerencias.MAX_IMAGENES} imágenes.`,
+      LIMIT_UNEXPECTED_FILE: `Puedes adjuntar hasta ${sugerencias.MAX_IMAGENES} imágenes.`,
+    };
+    res.status(400).json({ ok: false, error: mensajes[error.code] || 'No se pudieron recibir las imágenes.' });
+  });
+}
+
+app.post('/api/sugerencias', verifyToken, recibirImagenesSugerencia, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
   try {
-    const csv = await auditoria.exportarCsv(req.query);
-    const fecha = new Date().toISOString().slice(0, 10);
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="auditoria_${fecha}.csv"`);
-    res.send(csv);
+    const resultado = await sugerencias.crearSugerencia({
+      uid: req.user.uid,
+      categoria: req.body?.categoria,
+      tema: req.body?.tema,
+      titulo: req.body?.titulo,
+      descripcion: req.body?.descripcion,
+      archivos: req.files || [],
+    });
+    if (!resultado.ok) return res.status(resultado.estado).json({ ok: false, error: resultado.error });
+    res.status(201).json({ ok: true });
+  } catch (error) {
+    log.error('[SUGERENCIAS] Error al guardar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudo enviar la sugerencia. Inténtalo de nuevo.' });
+  }
+});
+
+app.get('/api/admin/sugerencias', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    res.json({ ok: true, ...(await sugerencias.listarSugerencias(req.query)) });
+  } catch (error) {
+    log.error('[SUGERENCIAS] Error al listar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudieron cargar las sugerencias.' });
+  }
+});
+
+app.patch('/api/admin/sugerencias/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const resultado = await sugerencias.cambiarEstado(req.params.id, req.body?.estado);
+    if (!resultado.ok) return res.status(resultado.estado).json({ ok: false, error: resultado.error });
+    res.json({ ok: true });
+  } catch (error) {
+    log.error('[SUGERENCIAS] Error al cambiar estado:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudo actualizar la sugerencia.' });
+  }
+});
+
+app.delete('/api/admin/sugerencias/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const resultado = await sugerencias.eliminarSugerencia(req.params.id);
+    if (!resultado.ok) return res.status(resultado.estado).json({ ok: false, error: resultado.error });
+    res.json({ ok: true });
+  } catch (error) {
+    log.error('[SUGERENCIAS] Error al eliminar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudo eliminar la sugerencia.' });
+  }
+});
+
+app.get('/api/admin/sugerencias/imagenes/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const imagen = await sugerencias.obtenerImagen(req.params.id);
+    if (!imagen) return res.status(404).json({ ok: false, error: 'Imagen no encontrada.' });
+    res.set('Cache-Control', 'private, max-age=86400');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.type(imagen.tipo).send(imagen.datos);
+  } catch (error) {
+    res.status(500).json({ ok: false, error: 'No se pudo cargar la imagen.' });
+  }
+});
+
+// Calidad de las respuestas del asistente para el dashboard (solo totales
+// anónimos, visible para cualquier usuario con sesión).
+app.get('/api/asistente/calidad', verifyToken, async (req, res) => {
+  try {
+    res.json({ ok: true, ...(await auditoria.calidadReciente(30)) });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: 'No se pudo obtener la calidad de las respuestas.' });
+  }
+});
+
+app.put('/api/consultas/:id/valoracion', verifyToken, async (req, res) => {
+  try {
+    const { valor = null, motivo = null } = req.body || {};
+    const resultado = await auditoria.valorarConsulta(req.params.id, valor, motivo);
+    if (!resultado.ok) {
+      const [estado, mensaje] = ERRORES_VALORACION[resultado.motivo] || [400, 'No se pudo guardar la valoración.'];
+      return res.status(estado).json({ ok: false, error: mensaje });
+    }
+    res.json({ ok: true });
   } catch (error) {
     res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// Reportes descargables (mismos filtros que la pantalla de Auditoría).
+const FORMATOS_REPORTE = {
+  excel: { generar: reportesAuditoria.generarExcel, tipo: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
+  pdf: { generar: reportesAuditoria.generarPdf, tipo: 'application/pdf' },
+};
+
+app.get('/api/admin/auditoria/reporte/:formato', verifyToken, requireAdmin, async (req, res) => {
+  const formato = FORMATOS_REPORTE[req.params.formato];
+  if (!formato) return res.status(404).json({ ok: false, error: 'Formato de reporte no disponible.' });
+  try {
+    const { buffer, nombre } = await formato.generar(req.query);
+    res.setHeader('Content-Type', formato.tipo);
+    res.setHeader('Content-Disposition', `attachment; filename="${nombre}"`);
+    res.setHeader('Content-Length', buffer.length);
+    res.send(Buffer.from(buffer));
+  } catch (error) {
+    log.error('[AUDITORIA] No se pudo generar el reporte:', error);
+    res.status(500).json({ ok: false, error: 'No se pudo generar el reporte.' });
   }
 });
 

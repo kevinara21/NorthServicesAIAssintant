@@ -1,7 +1,20 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { FiDownload, FiSettings, FiTrash2, FiVolume2, FiVolumeX } from 'react-icons/fi';
-import { MdHeadset, MdHeadsetOff, MdStop, MdVolumeUp } from 'react-icons/md';
+import {
+  MdHeadset, MdHeadsetOff, MdStop, MdVolumeUp,
+  MdThumbUp, MdThumbDown, MdOutlineThumbUp, MdOutlineThumbDown,
+} from 'react-icons/md';
 import { API_URL } from '../services/api';
+import useDescarga from '../hooks/useDescarga';
+import { useNotification } from '../context/NotificationContext';
+
+// Motivos fijos de "no útil" (el registro es anónimo: nunca se envía texto libre).
+const MOTIVOS_DISLIKE = [
+  { id: 'incorrecta', etiqueta: 'Incorrecta' },
+  { id: 'incompleta', etiqueta: 'Incompleta' },
+  { id: 'fuente_equivocada', etiqueta: 'Fuente equivocada' },
+  { id: 'no_entendio', etiqueta: 'No entendió la pregunta' },
+];
 
 // ============================================================================
 // Mapeo de entorno / Dev Logger
@@ -294,6 +307,7 @@ export default function Chatbot({
     logDebug('====================================');
   }, []);
 
+  const descargarArchivo = useDescarga();
   const [pregunta, setPregunta] = useState('');
   const [configAbierta, setConfigAbierta] = useState(false);
   const configRef = useRef(null);
@@ -322,6 +336,56 @@ export default function Chatbot({
 
   const [historial, setHistorial] = useState([]);
   const [cargando, setCargando] = useState(false);
+  const { notificarError } = useNotification();
+
+  // Cada usuario decide si quiere valorar las respuestas (activado por
+  // defecto). Se guarda por usuario en este navegador.
+  const claveValorar = `chat_valorar_respuestas_${uid || 'anonimo'}`;
+  const [valorarRespuestas, setValorarRespuestas] = useState(true);
+  useEffect(() => {
+    try {
+      setValorarRespuestas(localStorage.getItem(claveValorar) !== 'false');
+    } catch {
+      setValorarRespuestas(true);
+    }
+  }, [claveValorar]);
+  const cambiarValorarRespuestas = (activo) => {
+    setValorarRespuestas(activo);
+    try {
+      localStorage.setItem(claveValorar, String(activo));
+    } catch {
+      // La preferencia vale para esta sesión aunque no se pueda guardar.
+    }
+  };
+
+  // Valoración útil / no útil de una respuesta. Se marca al instante y se revierte si el
+  // servidor no lo guarda. Volver a pulsar el mismo botón quita el voto.
+  const valorarRespuesta = async (indice, valor, motivo = null) => {
+    const mensaje = historial[indice];
+    if (!mensaje?.consultaId) return;
+    const anterior = mensaje.valoracion || null;
+    const nueva = valor ? { valor, motivo } : null;
+
+    const ponerValoracion = (valoracion) => setHistorial((prev) => prev.map((item, i) => (
+      i === indice && item.consultaId === mensaje.consultaId ? { ...item, valoracion } : item
+    )));
+
+    ponerValoracion(nueva);
+    try {
+      const respuesta = await fetch(`${API_URL}/api/consultas/${mensaje.consultaId}/valoracion`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ valor: nueva?.valor ?? null, motivo: nueva?.motivo ?? null }),
+      });
+      if (!respuesta.ok) {
+        const datos = await respuesta.json().catch(() => ({}));
+        throw new Error(datos.error || 'No se pudo guardar tu valoración.');
+      }
+    } catch (error) {
+      ponerValoracion(anterior);
+      notificarError(error.message || 'No se pudo guardar tu valoración.');
+    }
+  };
   const [sonidoRespuesta, setSonidoRespuesta] = useState(() => {
     try {
       return localStorage.getItem('chat_sonido_respuesta') !== 'false';
@@ -437,6 +501,12 @@ export default function Chatbot({
   // lectura en español antes de enviar el texto a la voz. Se aplica DESPUÉS
   // de limpiarTextoParaVoz para que el sombreado y la narración coincidan.
   const DICCIONARIO_UNIDADES_TECNICAS = [
+    // Códigos de equipos de 5 o más dígitos (por ejemplo, los electrónicos
+    // 101113 o 101119): la voz los confundía con fechas ("10/11/19"). Se leen
+    // dígito por dígito, separados por un espacio fino (U+202F) que la voz
+    // respeta pero que no parte la palabra, así el sombreado sigue alineado.
+    // No toca decimales ni cifras con separador de miles (480.00, 1,500).
+    [/(?<![\d.,])\d{5,}(?![.,]?\d)/g, (codigo) => codigo.split('').join(' ')],
     // Torque y fuerza. Cada reemplazo es UNA sola palabra para que el número
     // de tokens no cambie y el sombreado quede alineado con el texto visible.
     [/\bft[\s/.-]*lbs?\b/gi, 'pieslibra'],
@@ -904,29 +974,8 @@ export default function Chatbot({
     }
   }, [mensajeLeyendo, palabraLeyendo]);
 
-  // Descarga de fuentes (archivos adjuntos)
-  const descargarFuente = async (ruta, etiqueta) => {
-    try {
-      const respuesta = await fetch(`${API_URL}${ruta}`, { headers: { Authorization: `Bearer ${token}` } });
-      if (!respuesta.ok) throw new Error('No se pudo descargar el recurso solicitado.');
-      const blob = await respuesta.blob();
-      const url = URL.createObjectURL(blob);
-
-      const disposicion = respuesta.headers.get('Content-Disposition') || '';
-      const partes = disposicion.match(/filename\*?=(?:UTF-8'')?["']?([^;"']+)["']?/i);
-      const nombreReal = partes
-        ? decodeURIComponent(partes[1].trim())
-        : (etiqueta || 'archivo');
-
-      const enlace = document.createElement('a');
-      enlace.href = url;
-      enlace.download = nombreReal;
-      enlace.click();
-      URL.revokeObjectURL(url);
-    } catch (error) {
-      window.alert(error.message);
-    }
-  };
+  // Descarga de fuentes (archivos adjuntos), con aviso y barra de avance.
+  const descargarFuente = (ruta, etiqueta) => descargarArchivo({ ruta, token, nombre: etiqueta });
 
   // =========================================================================
   // Envío de mensaje + stream SSE
@@ -1084,6 +1133,12 @@ export default function Chatbot({
         });
       };
 
+      // Identificador anónimo de esta consulta, para su valoración.
+      const consultaId = res.headers.get('X-Consulta-Id');
+      if (consultaId) {
+        actualizarUltimoBot((ultimo) => ({ ...ultimo, consultaId }));
+      }
+
       const volcarTextoPendiente = () => {
         framePendiente = null;
         if (!textoPendiente) return;
@@ -1171,6 +1226,7 @@ export default function Chatbot({
 
             actualizarUltimoBot((ultimo) => ({
               ...ultimo,
+              conError: true,
               texto:
                 data.error ||
                 'Ocurrió un error al procesar la consulta.',
@@ -1288,6 +1344,7 @@ export default function Chatbot({
         if (ultimo.emisor === 'bot') {
           nuevoHistorial[ultimoIndex] = {
             ...ultimo,
+            conError: true,
             texto:
               `Error: ${
                 error?.message ||
@@ -1447,6 +1504,18 @@ export default function Chatbot({
               {configAbierta && (
                 <div className="chatbot-config__menu" role="dialog" aria-label="Configuración del asistente">
                   <span className="chatbot-config__titulo">Configuración</span>
+                  <label className="chatbot-config__opcion">
+                    <span>
+                      <strong>Valorar respuestas</strong>
+                      <small>Muestra los botones útil / no útil para ayudar a mejorar el asistente. Es anónimo.</small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      className="chatbot-config__switch"
+                      checked={valorarRespuestas}
+                      onChange={(e) => cambiarValorarRespuestas(e.target.checked)}
+                    />
+                  </label>
                   {onCambiarAvisos && (
                   <label className="chatbot-config__opcion">
                     <span>
@@ -1530,6 +1599,8 @@ export default function Chatbot({
           const duracionRespuesta = !esUsuario
             ? formatearDuracionRespuesta(msg.metricas?.totalMs ?? msg.duracionMs)
             : '';
+          const valorable = valorarRespuestas && conEscucha && Boolean(msg.consultaId) && Boolean(msg.finalizadoEn) && !msg.conError;
+          const voto = msg.valoracion?.valor || null;
 
           return (
             <div
@@ -1602,6 +1673,52 @@ export default function Chatbot({
                       {mensajeLeyendo === i ? <MdStop aria-hidden="true" /> : <MdVolumeUp aria-hidden="true" />}
                       <span>{mensajeLeyendo === i ? 'Detener' : 'Escuchar'}</span>
                     </button>
+
+                    {valorable && (
+                      <div className="chat-valoracion" role="group" aria-label="¿Te sirvió esta respuesta?">
+                        <button
+                          type="button"
+                          className={`chat-valoracion__boton chat-valoracion__boton--util${voto === 'like' ? ' is-like' : ''}`}
+                          onClick={() => valorarRespuesta(i, voto === 'like' ? null : 'like')}
+                          aria-pressed={voto === 'like'}
+                          aria-label="Buena respuesta"
+                          title={voto === 'like' ? 'Quitar valoración' : 'Buena respuesta'}
+                        >
+                          {voto === 'like' ? <MdThumbUp aria-hidden="true" /> : <MdOutlineThumbUp aria-hidden="true" />}
+                        </button>
+                        <button
+                          type="button"
+                          className={`chat-valoracion__boton chat-valoracion__boton--no-util${voto === 'dislike' ? ' is-dislike' : ''}`}
+                          onClick={() => valorarRespuesta(i, voto === 'dislike' ? null : 'dislike')}
+                          aria-pressed={voto === 'dislike'}
+                          aria-label="Mala respuesta"
+                          title={voto === 'dislike' ? 'Quitar valoración' : 'Mala respuesta'}
+                        >
+                          {voto === 'dislike' ? <MdThumbDown aria-hidden="true" /> : <MdOutlineThumbDown aria-hidden="true" />}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {valorable && voto === 'like' && (
+                  <p className="chat-valoracion__gracias">Gracias, tu valoración ayuda a mejorar el asistente.</p>
+                )}
+
+                {valorable && voto === 'dislike' && (
+                  <div className="chat-valoracion__motivos">
+                    <span>¿Qué falló?</span>
+                    {MOTIVOS_DISLIKE.map(({ id, etiqueta }) => (
+                      <button
+                        type="button"
+                        key={id}
+                        className={`chat-valoracion__motivo${msg.valoracion?.motivo === id ? ' is-activo' : ''}`}
+                        aria-pressed={msg.valoracion?.motivo === id}
+                        onClick={() => valorarRespuesta(i, 'dislike', msg.valoracion?.motivo === id ? null : id)}
+                      >
+                        {etiqueta}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>

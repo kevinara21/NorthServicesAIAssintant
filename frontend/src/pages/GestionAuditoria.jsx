@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { FiActivity, FiClock, FiLock, FiDownload, FiDownloadCloud, FiMessageSquare, FiRefreshCw, FiSearch, FiTrendingUp } from 'react-icons/fi';
+import { FaFilePdf } from 'react-icons/fa';
+import { PiMicrosoftExcelLogoFill } from 'react-icons/pi';
+import { FiActivity, FiClock, FiLock, FiDownloadCloud, FiMessageSquare, FiRefreshCw, FiSearch, FiThumbsDown, FiThumbsUp, FiTrendingUp } from 'react-icons/fi';
 import { apiFetch, apiJson } from '../services/api';
 import OilLoader from '../components/common/OilLoader';
 import GraficaUsoAuditoria from '../components/GraficaUsoAuditoria';
+import SugerenciasAuditoria from '../components/SugerenciasAuditoria';
+import CalidadAsistente from '../components/CalidadAsistente';
 
 // Registro de auditoría: consultas al asistente y descargas de software,
 // manuales y archivos. Solo lo ve el Administrador.
@@ -16,6 +20,45 @@ const RESULTADOS = {
   cancelada: 'Cancelada',
   rechazada: 'Rechazada',
 };
+
+// Color del punto de cada resultado: verde si respondió con fuentes, ámbar si
+// conviene revisarla y gris si no es una consulta técnica. El rojo y el azul
+// quedan reservados para Consultas y Descargas en toda la pantalla.
+const ESTADO_RESULTADO = {
+  con_fuentes: 'ok',
+  sin_fuentes: 'revisar',
+  error: 'revisar',
+  rechazada: 'revisar',
+};
+
+function Resultado({ valor }) {
+  return (
+    <span className={`auditoria__estado auditoria__estado--${ESTADO_RESULTADO[valor] || 'neutro'}`}>
+      {RESULTADOS[valor] || valor}
+    </span>
+  );
+}
+
+// Motivos fijos que el usuario elige al marcar "no útil" en el chat.
+const MOTIVOS = {
+  incorrecta: 'Incorrecta',
+  incompleta: 'Incompleta',
+  fuente_equivocada: 'Fuente equivocada',
+  no_entendio: 'No entendió la pregunta',
+  sin_motivo: 'Sin motivo indicado',
+};
+
+function Valoracion({ valoracion }) {
+  if (!valoracion?.valor) return <span className="auditoria__tenue">Sin valorar</span>;
+  const util = valoracion.valor === 'like';
+  return (
+    <span className={`auditoria__voto auditoria__voto--${util ? 'like' : 'dislike'}`}>
+      {util ? <FiThumbsUp aria-hidden="true" /> : <FiThumbsDown aria-hidden="true" />}
+      {util ? 'Útil' : 'No útil'}
+      {!util && valoracion.motivo && <small>{MOTIVOS[valoracion.motivo] || valoracion.motivo}</small>}
+    </span>
+  );
+}
 
 const RECURSOS = {
   software: 'Software',
@@ -59,16 +102,16 @@ const formatoFecha = new Intl.DateTimeFormat('es-PE', {
 
 const segundos = (ms) => `${(Number(ms || 0) / 1000).toFixed(1)} s`;
 
-export default function GestionAuditoria({ token }) {
-  const [filtros, setFiltros] = useState({ desde: '', hasta: '', tipo: '', q: '' });
-  const [aplicados, setAplicados] = useState({ desde: '', hasta: '', tipo: '', q: '' });
+function UsoAuditoria({ token }) {
+  const [filtros, setFiltros] = useState({ desde: '', hasta: '', tipo: '', valoracion: '', q: '' });
+  const [aplicados, setAplicados] = useState({ desde: '', hasta: '', tipo: '', valoracion: '', q: '' });
   const [pagina, setPagina] = useState(1);
   const [agrupacion, setAgrupacion] = useState('auto');
   const [resumen, setResumen] = useState(null);
   const [listado, setListado] = useState({ eventos: [], total: 0, paginas: 1 });
   const [cargando, setCargando] = useState(true);
   const [actualizando, setActualizando] = useState(false);
-  const [exportando, setExportando] = useState(false);
+  const [exportando, setExportando] = useState('');
   const [error, setError] = useState('');
 
   const diasRango = diasDelRango(aplicados);
@@ -115,25 +158,33 @@ export default function GestionAuditoria({ token }) {
   };
 
   const limpiarFiltros = () => {
-    const vacio = { desde: '', hasta: '', tipo: '', q: '' };
+    const vacio = { desde: '', hasta: '', tipo: '', valoracion: '', q: '' };
     setFiltros(vacio);
     setPagina(1);
     setAgrupacion('auto');
     setAplicados(vacio);
   };
 
-  const exportar = async () => {
-    setExportando(true);
+  // Reporte PDF o Excel con los mismos filtros y agrupación de la pantalla.
+  const exportar = async (formato) => {
+    setExportando(formato);
+    setError('');
     try {
-      const respuesta = await apiFetch(`/api/admin/auditoria/exportar?${consulta()}`, {
+      const respuesta = await apiFetch(`/api/admin/auditoria/reporte/${formato}?${consulta({ agrupar: agruparEfectivo })}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!respuesta.ok) throw new Error('No se pudo exportar el registro.');
-      const blob = await respuesta.blob();
-      const url = URL.createObjectURL(blob);
+      if (!respuesta.ok) {
+        const datos = await respuesta.json().catch(() => ({}));
+        throw new Error(datos.error || 'No se pudo generar el reporte.');
+      }
+      const disposicion = respuesta.headers.get('Content-Disposition') || '';
+      const extension = formato === 'pdf' ? 'pdf' : 'xlsx';
+      const nombre = disposicion.match(/filename="?([^";]+)"?/i)?.[1]
+        || `Reporte_Auditoria_${new Date().toISOString().slice(0, 10)}.${extension}`;
+      const url = URL.createObjectURL(await respuesta.blob());
       const enlace = document.createElement('a');
       enlace.href = url;
-      enlace.download = `auditoria_${new Date().toISOString().slice(0, 10)}.csv`;
+      enlace.download = nombre;
       document.body.appendChild(enlace);
       enlace.click();
       enlace.remove();
@@ -141,7 +192,7 @@ export default function GestionAuditoria({ token }) {
     } catch (err) {
       setError(err.message);
     } finally {
-      setExportando(false);
+      setExportando('');
     }
   };
 
@@ -153,6 +204,9 @@ export default function GestionAuditoria({ token }) {
     : 0;
   const sinActividad = (resumen?.totalConsultas ?? 0) + (resumen?.totalDescargas ?? 0) === 0;
   const hayFiltros = Object.values(aplicados).some((valor) => valor !== '');
+  const valoraciones = resumen?.valoraciones || { likes: 0, dislikes: 0, motivos: [], fuentesDislike: [] };
+  const totalVotos = valoraciones.likes + valoraciones.dislikes;
+  const satisfaccion = totalVotos ? Math.round((valoraciones.likes / totalVotos) * 100) : 0;
 
   return (
     <section className="auditoria">
@@ -167,9 +221,25 @@ export default function GestionAuditoria({ token }) {
             <FiRefreshCw aria-hidden="true" className={actualizando ? 'auditoria__girando' : ''} />
             Actualizar
           </button>
-          <button type="button" className="auditoria__boton auditoria__boton--secundario" onClick={exportar} disabled={exportando || sinActividad}>
-            <FiDownload aria-hidden="true" />
-            {exportando ? 'Exportando…' : 'Exportar CSV'}
+          <button
+            type="button"
+            className="auditoria__boton auditoria__boton--secundario"
+            onClick={() => exportar('pdf')}
+            disabled={Boolean(exportando) || sinActividad}
+            title="Reporte con indicadores, gráficos y la actividad reciente"
+          >
+            <FaFilePdf aria-hidden="true" className="auditoria__icono-pdf" />
+            {exportando === 'pdf' ? 'Generando…' : 'Reporte PDF'}
+          </button>
+          <button
+            type="button"
+            className="auditoria__boton auditoria__boton--secundario"
+            onClick={() => exportar('excel')}
+            disabled={Boolean(exportando) || sinActividad}
+            title="Libro de Excel con el resumen, el uso en el tiempo y todo el detalle"
+          >
+            <PiMicrosoftExcelLogoFill aria-hidden="true" className="auditoria__icono-excel" />
+            {exportando === 'excel' ? 'Generando…' : 'Excel'}
           </button>
         </div>
       </header>
@@ -189,6 +259,15 @@ export default function GestionAuditoria({ token }) {
             <option value="">Todos</option>
             <option value="consulta">Consultas</option>
             <option value="descarga">Descargas</option>
+          </select>
+        </label>
+        <label>
+          <span>Valoración</span>
+          <select value={filtros.valoracion} onChange={(e) => setFiltros({ ...filtros, valoracion: e.target.value })}>
+            <option value="">Todas</option>
+            <option value="like">Útil</option>
+            <option value="dislike">No útil</option>
+            <option value="sin_valorar">Sin valorar</option>
           </select>
         </label>
         <label className="auditoria__buscar">
@@ -242,6 +321,8 @@ export default function GestionAuditoria({ token }) {
         ))}
       </div>
 
+      <CalidadAsistente token={token} />
+
       <div className="auditoria__panel">
         <div className="auditoria__panel-cabecera">
           <h3>Uso en el tiempo</h3>
@@ -269,6 +350,70 @@ export default function GestionAuditoria({ token }) {
 
       <div className="auditoria__paneles">
         <div className="auditoria__panel">
+          <h3 className="auditoria__titulo-icono auditoria__titulo-icono--util"><FiThumbsUp aria-hidden="true" /> Calidad de las respuestas</h3>
+          {totalVotos === 0 ? (
+            <p className="auditoria__vacio">Aún no hay valoraciones. Aparecen cuando el personal marca una respuesta del asistente como útil o no útil.</p>
+          ) : (
+            <div className="auditoria__satisfaccion">
+              <div className="auditoria__satisfaccion-cifra">
+                <strong>{satisfaccion}%</strong>
+                <span>de respuestas útiles</span>
+              </div>
+              <div
+                className="auditoria__satisfaccion-barra"
+                role="img"
+                aria-label={`${valoraciones.likes} útiles y ${valoraciones.dislikes} no útiles`}
+              >
+                <span className="auditoria__satisfaccion-like" style={{ width: `${satisfaccion}%` }} />
+                <span className="auditoria__satisfaccion-dislike" style={{ width: `${100 - satisfaccion}%` }} />
+              </div>
+              <ul className="auditoria__satisfaccion-detalle">
+                <li><FiThumbsUp aria-hidden="true" /> Útiles <strong>{valoraciones.likes}</strong></li>
+                <li><FiThumbsDown aria-hidden="true" /> No útiles <strong>{valoraciones.dislikes}</strong></li>
+              </ul>
+              <small>{totalVotos} de {resumen?.totalConsultas ?? 0} consultas valoradas</small>
+            </div>
+          )}
+        </div>
+
+        <div className="auditoria__panel">
+          <h3 className="auditoria__titulo-icono auditoria__titulo-icono--no-util"><FiThumbsDown aria-hidden="true" /> Motivos de respuestas no útiles</h3>
+          {(valoraciones.motivos || []).length === 0 ? (
+            <p className="auditoria__vacio">Ninguna respuesta marcada como no útil.</p>
+          ) : (
+            <ul className="auditoria__ranking auditoria__ranking--dislike">
+              {valoraciones.motivos.map((fila) => (
+                <li key={fila.motivo}>
+                  <span>{MOTIVOS[fila.motivo] || fila.motivo}</span>
+                  <strong>{fila.total}</strong>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        <div className="auditoria__panel">
+          <h3 className="auditoria__titulo-icono auditoria__titulo-icono--no-util"><FiThumbsDown aria-hidden="true" /> Fuentes en respuestas no útiles</h3>
+          {(valoraciones.fuentesDislike || []).length === 0 ? (
+            <p className="auditoria__vacio">Sin fuentes en respuestas no útiles.</p>
+          ) : (
+            <>
+              <ul className="auditoria__ranking auditoria__ranking--dislike">
+                {valoraciones.fuentesDislike.map((fila) => (
+                  <li key={fila.fuente}>
+                    <span>{fila.fuente}</span>
+                    <strong>{fila.total}</strong>
+                  </li>
+                ))}
+              </ul>
+              <p className="auditoria__nota">Conviene revisar estos manuales o su indexación.</p>
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="auditoria__paneles">
+        <div className="auditoria__panel">
           <h3>Resultado de las consultas</h3>
           {(resumen?.porResultado || []).length === 0 ? (
             <p className="auditoria__vacio">Sin consultas registradas.</p>
@@ -276,7 +421,7 @@ export default function GestionAuditoria({ token }) {
             <ul className="auditoria__ranking">
               {resumen.porResultado.map((fila) => (
                 <li key={fila.resultado}>
-                  <span>{RESULTADOS[fila.resultado] || fila.resultado}</span>
+                  <span><Resultado valor={fila.resultado} /></span>
                   <strong>{fila.total}</strong>
                 </li>
               ))}
@@ -289,7 +434,7 @@ export default function GestionAuditoria({ token }) {
           {(resumen?.fuentes || []).length === 0 ? (
             <p className="auditoria__vacio">El asistente aún no ha citado fuentes.</p>
           ) : (
-            <ul className="auditoria__ranking">
+            <ul className="auditoria__ranking auditoria__ranking--consultas">
               {resumen.fuentes.map((fila) => (
                 <li key={fila.fuente}>
                   <span>{fila.fuente}</span>
@@ -305,7 +450,7 @@ export default function GestionAuditoria({ token }) {
           {(resumen?.descargas || []).length === 0 ? (
             <p className="auditoria__vacio">Sin descargas registradas.</p>
           ) : (
-            <ul className="auditoria__ranking">
+            <ul className="auditoria__ranking auditoria__ranking--descargas">
               {resumen.descargas.map((fila) => (
                 <li key={fila.archivo}>
                   <span>
@@ -331,12 +476,13 @@ export default function GestionAuditoria({ token }) {
                 <th>Fuentes citadas / Archivo</th>
                 <th>Resultado</th>
                 <th>Duración</th>
+                <th>Valoración</th>
               </tr>
             </thead>
             <tbody>
               {listado.eventos.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="auditoria__vacio">No hay eventos con estos filtros.</td>
+                  <td colSpan={6} className="auditoria__vacio">No hay eventos con estos filtros.</td>
                 </tr>
               ) : listado.eventos.map((evento) => (
                 <tr key={evento.id}>
@@ -353,10 +499,11 @@ export default function GestionAuditoria({ token }) {
                   </td>
                   <td>
                     {evento.tipo === 'consulta'
-                      ? (RESULTADOS[evento.resultado] || evento.resultado)
+                      ? <Resultado valor={evento.resultado} />
                       : (RECURSOS[evento.recurso] || evento.recurso)}
                   </td>
                   <td>{segundos(evento.duracionMs)}</td>
+                  <td>{evento.tipo === 'consulta' ? <Valoracion valoracion={evento.valoracion} /> : <span className="auditoria__tenue">—</span>}</td>
                 </tr>
               ))}
             </tbody>
@@ -371,5 +518,50 @@ export default function GestionAuditoria({ token }) {
         )}
       </div>
     </section>
+  );
+}
+
+// Auditoría tiene dos pestañas: el uso de la plataforma y el buzón anónimo de
+// sugerencias. La pestaña de sugerencias muestra cuántas hay sin revisar.
+export default function GestionAuditoria({ token }) {
+  const [pestana, setPestana] = useState('uso');
+  const [nuevas, setNuevas] = useState(0);
+
+  useEffect(() => {
+    apiJson('/api/admin/sugerencias?estado=nueva', { headers: { Authorization: `Bearer ${token}` } })
+      .then((respuesta) => setNuevas(respuesta.porEstado?.nueva || 0))
+      .catch(() => {});
+  }, [token]);
+
+  const pestanas = [
+    { id: 'uso', etiqueta: 'Uso y calidad', icono: FiActivity },
+    { id: 'sugerencias', etiqueta: 'Sugerencias', icono: FiMessageSquare, contador: nuevas },
+  ];
+
+  return (
+    <div className="auditoria-contenedor">
+      <div className="auditoria__pestanas" role="tablist" aria-label="Secciones de auditoría">
+        {pestanas.map(({ id, etiqueta, icono: Icono, contador }) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            id={`auditoria-pestana-${id}`}
+            aria-selected={pestana === id}
+            aria-controls={`auditoria-panel-${id}`}
+            className={`auditoria__pestana${pestana === id ? ' is-activa' : ''}`}
+            onClick={() => setPestana(id)}
+          >
+            <Icono aria-hidden="true" /> {etiqueta}
+            {contador > 0 && <span className="auditoria__pestana-contador" title={`${contador} sin revisar`}>{contador > 99 ? '99+' : contador}</span>}
+          </button>
+        ))}
+      </div>
+      <div role="tabpanel" id={`auditoria-panel-${pestana}`} aria-labelledby={`auditoria-pestana-${pestana}`}>
+        {pestana === 'uso'
+          ? <UsoAuditoria token={token} />
+          : <SugerenciasAuditoria token={token} onConteoNuevas={setNuevas} />}
+      </div>
+    </div>
   );
 }

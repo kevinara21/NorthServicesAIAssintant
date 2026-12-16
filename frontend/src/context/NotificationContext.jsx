@@ -27,6 +27,10 @@ export function NotificationProvider({ children }) {
       tipo: opciones.tipo || 'info', // 'proceso' | 'exito' | 'error' | 'advertencia' | 'info'
       duracion: typeof opciones.duracion === 'number' ? opciones.duracion : 4500,
       icono: opciones.icono || null,
+      // Avance de 0 a 100 para procesos con progreso conocido (descargas).
+      progreso: typeof opciones.progreso === 'number' ? opciones.progreso : null,
+      // Se ejecuta si el usuario cierra el aviso (por ejemplo, para cancelar).
+      alCerrar: typeof opciones.alCerrar === 'function' ? opciones.alCerrar : null,
       creadoEn: Date.now(),
     };
 
@@ -46,7 +50,12 @@ export function NotificationProvider({ children }) {
     if (!id || !mensaje) return;
     setNotificaciones((prev) => prev.map((item) => (
       item.id === id
-        ? { ...item, mensaje: String(mensaje), titulo: opciones.titulo || item.titulo }
+        ? {
+          ...item,
+          mensaje: String(mensaje),
+          titulo: opciones.titulo || item.titulo,
+          progreso: 'progreso' in opciones ? opciones.progreso : item.progreso,
+        }
         : item
     )));
   }, []);

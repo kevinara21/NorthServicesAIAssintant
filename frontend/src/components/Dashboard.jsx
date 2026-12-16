@@ -1,11 +1,10 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   FiBell,
   FiBookOpen,
   FiFolder,
   FiChevronRight,
   FiExternalLink,
-  FiWifi,
   FiHome,
   FiLogOut,
   FiMenu,
@@ -14,13 +13,14 @@ import {
   FiUser,
   FiUsers,
   FiX,
-  FiMonitor,
   FiTrash2,
   FiShield,
   FiInfo,
   FiActivity,
 } from 'react-icons/fi';
 import { FaRobot } from 'react-icons/fa';
+import { LuCog, LuGauge, LuLightbulb, LuMonitorPlay, LuSatelliteDish } from 'react-icons/lu';
+import { SiGoogledrive } from 'react-icons/si';
 import { apiFetch } from '../services/api';
 import ThemeToggle from './common/ThemeToggle';
 import AvisosAsistente, { guardarAvisosActivos, leerAvisosActivos } from './AvisosAsistente';
@@ -40,6 +40,7 @@ const MonitoreoPozos = lazy(() => import('./MonitoreoPozos'));
 const Papelera = lazy(() => import('../pages/Papelera'));
 const InformacionSistema = lazy(() => import('../pages/InformacionSistema'));
 const GestionAuditoria = lazy(() => import('../pages/GestionAuditoria'));
+const BuzonSugerencias = lazy(() => import('./BuzonSugerencias'));
 
 const cargandoVista = <div className="dashboard-view-loading">Cargando…</div>;
 
@@ -60,6 +61,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   // Avisos periódicos de ayuda del asistente: preferencia por usuario.
   const [avisosAsistente, setAvisosAsistente] = useState(() => leerAvisosActivos(usuario?.uid));
   const [monitoreoAbierto, setMonitoreoAbierto] = useState(false);
+  const [sugerenciaAbierta, setSugerenciaAbierta] = useState(false);
   const [notificacionesAbiertas, setNotificacionesAbiertas] = useState(false);
   const panelAsistenteRef = useRef(null);
   const botonAsistenteRef = useRef(null);
@@ -79,25 +81,50 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const nombreCompleto = [usuario?.nombre, usuario?.apellido].filter(Boolean).join(' ') || 'Usuario';
   const notificacionesSinLeer = notificacionesVivas.filter((n) => !n.leida).length;
 
-  useEffect(() => {
-    if (!token) return undefined;
-    let vigente = true;
-    apiFetch('/api/perfil', { headers: { Authorization: `Bearer ${token}` } })
-      .then((res) => res.json())
-      .then((data) => {
-        if (!vigente || !data?.ok) return;
-        setPuedeUsarStarlink(esAdministrador || data.usuario?.puedeUsarStarlink === true);
-        setPuedeUsarRecursos(esAdministrador || data.usuario?.puedeUsarRecursos === true);
-        setPuedeUsarArchivos(esAdministrador || data.usuario?.puedeUsarArchivos === true);
-      })
-      .catch(() => {
-        if (!vigente) return;
+  // Pide al backend los módulos que puede usar el usuario. Devuelve los
+  // permisos para que "Ver cambios" sepa si ya puede abrir el módulo nuevo.
+  const cargarPermisos = useCallback(async (esVigente = () => true) => {
+    try {
+      const res = await apiFetch('/api/perfil', { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (!data?.ok) return null;
+      const permisos = {
+        facturacion: esAdministrador || data.usuario?.puedeUsarStarlink === true,
+        recursos: esAdministrador || data.usuario?.puedeUsarRecursos === true,
+        archivos: esAdministrador || data.usuario?.puedeUsarArchivos === true,
+      };
+      if (esVigente()) {
+        setPuedeUsarStarlink(permisos.facturacion);
+        setPuedeUsarRecursos(permisos.recursos);
+        setPuedeUsarArchivos(permisos.archivos);
+      }
+      return permisos;
+    } catch {
+      if (esVigente()) {
         setPuedeUsarStarlink(esAdministrador);
         setPuedeUsarRecursos(esAdministrador);
         setPuedeUsarArchivos(esAdministrador);
-      });
-    return () => { vigente = false; };
+      }
+      return null;
+    }
   }, [token, esAdministrador]);
+
+  useEffect(() => {
+    if (!token) return undefined;
+    let vigente = true;
+    cargarPermisos(() => vigente);
+    return () => { vigente = false; };
+  }, [token, cargarPermisos]);
+
+  // Cuando el Administrador cambia los permisos de un rol, el aviso llega en
+  // vivo y el menú se actualiza solo con los módulos nuevos.
+  const ultimoAvisoRol = useRef(notificacionesVivas.find((n) => n.tipo === 'rol_actualizado')?.id);
+  useEffect(() => {
+    const aviso = notificacionesVivas.find((n) => n.tipo === 'rol_actualizado');
+    if (!aviso || aviso.id === ultimoAvisoRol.current) return;
+    ultimoAvisoRol.current = aviso.id;
+    cargarPermisos();
+  }, [notificacionesVivas, cargarPermisos]);
 
   // Si el Administrador retira el acceso mientras el usuario está en una vista
   // que ya no puede usar, se vuelve al inicio.
@@ -172,7 +199,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
     { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales al repositorio.' },
     { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de las cuentas.' },
     { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield, desc: 'Categorías, permisos y sincronización.' },
-    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales.' }] : []),
+    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales.' }] : []),
     { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas y descargas registradas.' },
   ];
 
@@ -180,7 +207,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
     { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales al repositorio.' },
     { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de las cuentas.' },
     { id: 'conocimiento', label: 'Conocimiento y roles', icon: FiShield, desc: 'Categorías, permisos y sincronización de la IA.' },
-    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales Starlink.' }] : []),
+    ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales Starlink.' }] : []),
     { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas al asistente y descargas registradas.' },
   ];
 
@@ -190,7 +217,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const opcionesAdminRol = [
 
     ...(puedeUsarStarlink
-      ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: FiWifi, desc: 'Kits, pagos y credenciales Starlink.' }]
+      ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales Starlink.' }]
       : []),
   ];
 
@@ -261,7 +288,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
               )}
             </div>
             <aside className="company-pages">
-              <span className="dashboard-eyebrow">Páginas</span>
+              <span className="dashboard-eyebrow">Accesos y sugerencias</span>
               <div className="company-overview">
                 <span className="company-overview-label">North Services &amp; Rental Tools</span>
                 <p>Desde 2009, desarrollamos servicios de Perforación Direccional, SlickLine, Fluidos de Perforación, Cementación, Fractura y Acidificación para proyectos exigentes en la región.</p>
@@ -274,32 +301,44 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                 {/* Enlace global: se muestra siempre, aunque el Administrador
                     haya deshabilitado Drive para el asistente. */}
                 <a href="https://drive.google.com/drive/folders/1Bdm_qnQ_ccSnL2MRTFfJHoPnwHju5DYd?usp=sharing" target="_blank" rel="noreferrer">
-                  <span>
+                  <span className="acceso-icono"><SiGoogledrive aria-hidden="true" /></span>
+                  <span className="acceso-texto">
                     <strong>Drive compartido</strong>
                     <small>Acceso a la carpeta compartida de recursos de la empresa</small>
                   </span>
                   <FiExternalLink aria-hidden="true" />
                 </a>
                 <a href="https://northservices.com.pe/inventorymwd/" target="_blank" rel="noreferrer">
-                  <span>
+                  <span className="acceso-icono"><LuGauge aria-hidden="true" /></span>
+                  <span className="acceso-texto">
                     <strong>Inventario MWD / LWD</strong>
                     <small>Herramientas de medición y registro durante la perforación</small>
                   </span>
                   <FiExternalLink aria-hidden="true" />
                 </a>
                 <a href="https://northservices.com.pe/inventorymotors/" target="_blank" rel="noreferrer">
-                  <span>
-                    <strong>Inventario Motors</strong>
+                  <span className="acceso-icono"><LuCog aria-hidden="true" /></span>
+                  <span className="acceso-texto">
+                    <strong>Inventario Motores</strong>
                     <small>Equipos, motores y componentes disponibles</small>
                   </span>
                   <FiExternalLink aria-hidden="true" />
                 </a>
                 <button type="button" className="company-inventory-link-button" onClick={() => setMonitoreoAbierto(true)}>
-                  <span>
+                  <span className="acceso-icono"><LuMonitorPlay aria-hidden="true" /></span>
+                  <span className="acceso-texto">
                     <strong>Monitoreo de pozos</strong>
                     <small>Monitoreo remoto en vivo - enlaces compartidos</small>
                   </span>
-                  <FiMonitor aria-hidden="true" />
+                  <FiChevronRight aria-hidden="true" />
+                </button>
+                <button type="button" className="company-inventory-link-button" onClick={() => setSugerenciaAbierta(true)}>
+                  <span className="acceso-icono"><LuLightbulb aria-hidden="true" /></span>
+                  <span className="acceso-texto">
+                    <strong>Sugerir una mejora</strong>
+                    <small>Envía de forma anónima una idea para mejorar el sistema</small>
+                  </span>
+                  <FiChevronRight aria-hidden="true" />
                 </button>
               </div>
             </aside>
@@ -424,6 +463,17 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
           <Suspense fallback={cargandoVista}>{renderVista()}</Suspense>
         </div>
       </main>
+
+      {sugerenciaAbierta && (
+        <Suspense fallback={null}>
+          <BuzonSugerencias
+            token={token}
+            uid={usuario?.uid}
+            onCerrar={() => setSugerenciaAbierta(false)}
+            permisos={{ archivos: esAdministrador || puedeUsarArchivos, recursos: esAdministrador || puedeUsarRecursos, starlink: esAdministrador || puedeUsarStarlink }}
+          />
+        </Suspense>
+      )}
 
       {monitoreoAbierto && (
         <Suspense fallback={null}>

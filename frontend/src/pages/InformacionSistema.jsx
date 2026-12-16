@@ -1,11 +1,12 @@
-import { FiActivity, FiCpu, FiExternalLink, FiFolder, FiLayers, FiMail, FiMessageCircle, FiServer, FiSearch, FiUser, FiWifi } from 'react-icons/fi';
+import { FiActivity, FiCpu, FiExternalLink, FiFolder, FiLayers, FiMail, FiMessageCircle, FiServer, FiSearch, FiUser } from 'react-icons/fi';
+import { LuSatelliteDish } from 'react-icons/lu';
 import { SiExpress, SiFirebase, SiGooglegemini, SiGoogledrive, SiMongodb, SiNodedotjs, SiReact, SiVite } from 'react-icons/si';
 
 const capacidades = [
   { icon: FiSearch, titulo: 'Información al instante', texto: 'Consulta información de la empresa de forma rápida y clara para resolver dudas del día a día.', color: 'blue' },
   { icon: FiFolder, titulo: 'Documentos en un solo lugar', texto: 'Encuentra manuales y recursos internos fácilmente, con el material del equipo siempre a la mano.', color: 'green' },
   { icon: FiActivity, titulo: 'Datos técnicos y operativos', texto: 'Revisa información organizada para comprender cada situación y tomar decisiones con confianza.', color: 'amber' },
-  { icon: FiWifi, titulo: 'Gestión de Starlink', texto: 'Administra equipos Starlink y da seguimiento a pagos, estado y servicios desde un mismo espacio.', color: 'cyan' },
+  { icon: LuSatelliteDish, titulo: 'Gestión de Starlink', texto: 'Administra equipos Starlink y da seguimiento a pagos, estado y servicios desde un mismo espacio.', color: 'cyan' },
   { icon: FiLayers, titulo: 'Procesos más ordenados', texto: 'Centraliza actividades internas para una gestión más eficiente, clara y fácil de seguir.', color: 'violet' },
   { icon: FiCpu, titulo: 'Asistente inteligente', texto: 'Obtén apoyo con inteligencia artificial para resolver consultas, encontrar información y agilizar tareas del día a día.', color: 'red' },
 ];
@@ -21,7 +22,7 @@ const tecnologias = [
   { icon: SiMongodb, nombre: 'MongoDB Atlas', detalle: 'Conocimiento y búsqueda RAG', grupo: 'Datos' },
   { icon: SiGooglegemini, nombre: 'Gemini', detalle: 'Generación de respuestas e IA', grupo: 'Inteligencia artificial' },
   { icon: SiGoogledrive, nombre: 'Google Drive', detalle: 'Lectura de reportes operativos', grupo: 'Integraciones' },
-  { icon: FiWifi, nombre: 'Starlink', detalle: 'Servicios y pagos', grupo: 'Integraciones' },
+  { icon: LuSatelliteDish, nombre: 'Starlink', detalle: 'Servicios y pagos', grupo: 'Integraciones' },
   { icon: FiServer, nombre: 'cPanel / MySQL', detalle: 'Inventarios del hosting', grupo: 'Integraciones' },
 ];
 

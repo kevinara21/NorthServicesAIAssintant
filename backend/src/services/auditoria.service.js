@@ -14,6 +14,7 @@
  * cuando la respuesta ya terminó y cualquier error solo queda en el log.
  */
 
+const { ObjectId } = require('mongodb');
 const log = require('../utils/logger');
 const { getDB } = require('../db/mongodb');
 
@@ -65,6 +66,69 @@ async function guardar(evento) {
 }
 
 // ============================================================
+// VALORACIÓN DE LAS RESPUESTAS (útil / no útil desde el chat)
+// ============================================================
+
+// La valoración también es anónima: solo se guarda si la respuesta fue útil
+// y, si no lo fue, uno de estos motivos fijos (nunca texto libre).
+const MOTIVOS_DISLIKE = ['incorrecta', 'incompleta', 'fuente_equivocada', 'no_entendio'];
+const VIGENCIA_VALORACION_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Consultas cuyo evento todavía no se ha escrito en la base (la respuesta
+// sigue en curso o se está guardando). Si el usuario vota antes, el voto se
+// guarda aquí y se aplica al escribir el evento.
+const pendientes = new Map();
+const VIGENCIA_PENDIENTE_MS = 10 * 60 * 1000;
+
+function limpiarPendientes() {
+  const limite = Date.now() - VIGENCIA_PENDIENTE_MS;
+  for (const [id, pendiente] of pendientes) {
+    if (pendiente.creado < limite) pendientes.delete(id);
+  }
+}
+
+function normalizarValoracion(valor, motivo) {
+  if (valor === null || valor === '' || valor === undefined) return { valoracion: null };
+  if (valor !== 'like' && valor !== 'dislike') return null;
+  if (valor === 'like') return { valoracion: { valor, motivo: null } };
+  const motivoValido = MOTIVOS_DISLIKE.includes(motivo) ? motivo : null;
+  return { valoracion: { valor, motivo: motivoValido } };
+}
+
+async function aplicarValoracion(id, valoracion) {
+  const cambio = valoracion
+    ? { $set: { valoracion: { ...valoracion, fecha: new Date() } } }
+    : { $unset: { valoracion: '' } };
+  const { matchedCount } = await coleccion().updateOne({ _id: id, tipo: 'consulta' }, cambio);
+  return matchedCount > 0;
+}
+
+/**
+ * Guarda (o quita, con valor null) la valoración de una respuesta del
+ * asistente. Devuelve false si la consulta no existe o ya es muy antigua.
+ */
+async function valorarConsulta(idTexto, valor, motivo) {
+  if (!ObjectId.isValid(idTexto) || String(idTexto).length !== 24) return { ok: false, motivo: 'id' };
+  const normalizada = normalizarValoracion(valor, motivo);
+  if (!normalizada) return { ok: false, motivo: 'valor' };
+
+  const id = new ObjectId(String(idTexto));
+  if (Date.now() - id.getTimestamp().getTime() > VIGENCIA_VALORACION_MS) return { ok: false, motivo: 'antigua' };
+
+  await asegurarPreparado();
+  if (await aplicarValoracion(id, normalizada.valoracion)) return { ok: true };
+
+  // El evento aún no está en la base: se recuerda el voto y se reintenta por
+  // si se escribió entre tanto.
+  const pendiente = pendientes.get(String(id));
+  if (!pendiente) return { ok: false, motivo: 'no_existe' };
+  pendiente.valoracion = normalizada.valoracion;
+  pendiente.tieneVoto = true;
+  if (await aplicarValoracion(id, normalizada.valoracion)) pendientes.delete(String(id));
+  return { ok: true };
+}
+
+// ============================================================
 // CONSULTAS AL ASISTENTE
 // ============================================================
 
@@ -111,6 +175,13 @@ function observarConsulta(res, inicio = Date.now()) {
   const estado = { fuentes: new Set(), error: false };
   const escribirOriginal = res.write.bind(res);
 
+  // Identificador anónimo de la consulta: el chat lo recibe en la cabecera
+  // X-Consulta-Id y lo usa para enviar el útil / no útil de esa respuesta.
+  const id = new ObjectId();
+  limpiarPendientes();
+  pendientes.set(String(id), { creado: Date.now(), tieneVoto: false, valoracion: null });
+  if (!res.headersSent) res.setHeader('X-Consulta-Id', String(id));
+
   res.write = (chunk, ...resto) => {
     try {
       leerEventosSse(estado, chunk);
@@ -120,13 +191,22 @@ function observarConsulta(res, inicio = Date.now()) {
     return escribirOriginal(chunk, ...resto);
   };
 
-  res.once('close', () => {
-    guardar({
+  res.once('close', async () => {
+    await guardar({
+      _id: id,
       tipo: 'consulta',
       resultado: resultadoConsulta(estado, res),
       fuentes: [...estado.fuentes],
       duracionMs: Date.now() - inicio,
     });
+    // Voto que llegó antes de escribir el evento.
+    const pendiente = pendientes.get(String(id));
+    pendientes.delete(String(id));
+    if (pendiente?.tieneVoto) {
+      aplicarValoracion(id, pendiente.valoracion).catch((error) => {
+        log.warn('[AUDITORIA] No se pudo aplicar la valoración pendiente:', error.message);
+      });
+    }
   });
 }
 
@@ -256,9 +336,18 @@ function escaparRegex(texto) {
 }
 
 // `desde` y `hasta` llegan como YYYY-MM-DD; `hasta` incluye todo ese día.
-function construirFiltro({ tipo, desde, hasta, q } = {}) {
+function construirFiltro({ tipo, desde, hasta, q, valoracion } = {}) {
   const filtro = {};
   if (tipo === 'consulta' || tipo === 'descarga') filtro.tipo = tipo;
+
+  // La valoración solo existe en las consultas.
+  if (valoracion === 'like' || valoracion === 'dislike') {
+    filtro.tipo = 'consulta';
+    filtro['valoracion.valor'] = valoracion;
+  } else if (valoracion === 'sin_valorar') {
+    filtro.tipo = 'consulta';
+    filtro.valoracion = { $exists: false };
+  }
 
   const inicio = fechaValida(desde);
   const finBase = fechaValida(hasta);
@@ -277,7 +366,10 @@ function construirFiltro({ tipo, desde, hasta, q } = {}) {
 }
 
 // Solo los campos anónimos, por si quedara algún evento antiguo sin limpiar.
-const PROYECCION = { tipo: 1, fecha: 1, resultado: 1, fuentes: 1, recurso: 1, archivo: 1, duracionMs: 1 };
+const PROYECCION = {
+  tipo: 1, fecha: 1, resultado: 1, fuentes: 1, recurso: 1, archivo: 1, duracionMs: 1,
+  'valoracion.valor': 1, 'valoracion.motivo': 1,
+};
 
 async function listarEventos(parametros = {}) {
   await asegurarPreparado();
@@ -366,6 +458,22 @@ async function resumen(parametros = {}) {
           { $match: { tipo: 'consulta', resultado: { $in: ['con_fuentes', 'sin_fuentes'] } } },
           { $group: { _id: null, promedioMs: { $avg: '$duracionMs' } } },
         ],
+        valoraciones: [
+          { $match: { tipo: 'consulta', 'valoracion.valor': { $in: ['like', 'dislike'] } } },
+          { $group: { _id: '$valoracion.valor', total: { $sum: 1 } } },
+        ],
+        motivos: [
+          { $match: { tipo: 'consulta', 'valoracion.valor': 'dislike' } },
+          { $group: { _id: { $ifNull: ['$valoracion.motivo', 'sin_motivo'] }, total: { $sum: 1 } } },
+          { $sort: { total: -1 } },
+        ],
+        fuentesDislike: [
+          { $match: { tipo: 'consulta', 'valoracion.valor': 'dislike' } },
+          { $unwind: '$fuentes' },
+          { $group: { _id: '$fuentes', total: { $sum: 1 } } },
+          { $sort: { total: -1 } },
+          { $limit: 5 },
+        ],
       },
     },
   ]).toArray();
@@ -389,7 +497,16 @@ async function resumen(parametros = {}) {
     puntos.set(fila._id.periodo, actual);
   }
 
+  const votos = { like: 0, dislike: 0 };
+  for (const fila of resultado.valoraciones) votos[fila._id] = fila.total;
+
   return {
+    valoraciones: {
+      likes: votos.like,
+      dislikes: votos.dislike,
+      motivos: resultado.motivos.map((fila) => ({ motivo: fila._id, total: fila.total })),
+      fuentesDislike: resultado.fuentesDislike.map((fila) => ({ fuente: fila._id, total: fila.total })),
+    },
     agrupar,
     serie: completarSerie(puntos, agrupar, soloFecha(parametros.desde), soloFecha(parametros.hasta)),
     totalConsultas: totales.consulta,
@@ -402,49 +519,58 @@ async function resumen(parametros = {}) {
   };
 }
 
-function celdaCsv(valor) {
-  const texto = Array.isArray(valor) ? valor.join(' | ') : String(valor ?? '');
-  // Evita que Excel interprete una celda como fórmula.
-  const seguro = /^[=+\-@]/.test(texto) ? `'${texto}` : texto;
-  return `"${seguro.replace(/"/g, '""')}"`;
+/**
+ * Calidad de las respuestas para el dashboard: % de respuestas útiles en los
+ * últimos `dias` y en el periodo anterior del mismo largo (para la tendencia).
+ * Solo devuelve totales, nunca eventos.
+ */
+async function calidadReciente(dias = 30) {
+  await asegurarPreparado();
+  const ahora = Date.now();
+  const largo = dias * 24 * 60 * 60 * 1000;
+  const inicioActual = new Date(ahora - largo);
+  const inicioAnterior = new Date(ahora - 2 * largo);
+
+  const filas = await coleccion().aggregate([
+    { $match: { tipo: 'consulta', 'valoracion.valor': { $in: ['like', 'dislike'] }, fecha: { $gte: inicioAnterior } } },
+    {
+      $group: {
+        _id: { actual: { $gte: ['$fecha', inicioActual] }, valor: '$valoracion.valor' },
+        total: { $sum: 1 },
+      },
+    },
+  ]).toArray();
+
+  const periodo = (actual) => {
+    const likes = filas.find((f) => f._id.actual === actual && f._id.valor === 'like')?.total || 0;
+    const dislikes = filas.find((f) => f._id.actual === actual && f._id.valor === 'dislike')?.total || 0;
+    const total = likes + dislikes;
+    return { likes, dislikes, total, porcentaje: total ? Math.round((likes / total) * 100) : null };
+  };
+
+  return { dias, actual: periodo(true), anterior: periodo(false) };
 }
 
-async function exportarCsv(parametros = {}) {
+/**
+ * Eventos (más recientes primero) para los reportes Excel y PDF, con los
+ * mismos filtros que la tabla de Auditoría.
+ */
+async function eventosParaReporte(parametros = {}) {
   await asegurarPreparado();
-  const eventos = await coleccion()
+  return coleccion()
     .find(construirFiltro(parametros), { projection: PROYECCION })
     .sort({ fecha: -1 })
     .limit(LIMITE_EXPORTACION)
     .toArray();
-
-  const columnas = ['Fecha (Lima)', 'Tipo', 'Resultado / Recurso', 'Fuentes citadas / Archivo', 'Duración (ms)'];
-  const formatoFecha = new Intl.DateTimeFormat('es-PE', {
-    timeZone: ZONA_HORARIA,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
-
-  const filas = eventos.map((evento) => [
-    formatoFecha.format(evento.fecha),
-    evento.tipo,
-    evento.tipo === 'consulta' ? evento.resultado : evento.recurso,
-    evento.tipo === 'consulta' ? evento.fuentes || [] : evento.archivo,
-    evento.duracionMs,
-  ].map(celdaCsv).join(','));
-
-  // BOM para que Excel abra las tildes correctamente.
-  return `﻿${columnas.map(celdaCsv).join(',')}\n${filas.join('\n')}\n`;
 }
 
 module.exports = {
   observarConsulta,
+  valorarConsulta,
   auditarDescarga,
   listarEventos,
   resumen,
-  exportarCsv,
+  eventosParaReporte,
+  calidadReciente,
+  LIMITE_EXPORTACION,
 };
