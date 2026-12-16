@@ -24,6 +24,8 @@ servicios externos que se habilitan mediante configuración.
 - [Usuarios, roles y permisos](#usuarios-roles-y-permisos)
 - [Contraseñas, verificación y mensajes](#contraseñas-verificación-y-mensajes)
 - [Monitoreo y Starlink](#monitoreo-y-starlink)
+- [Auditoría y calidad de las respuestas](#auditoría-y-calidad-de-las-respuestas)
+- [Buzón de sugerencias](#buzón-de-sugerencias)
 - [Acerca de](#acerca-de)
 - [Sesión, notificaciones y accesibilidad](#sesión-notificaciones-y-accesibilidad)
 - [Estructura del repositorio](#estructura-del-repositorio)
@@ -42,6 +44,8 @@ servicios externos que se habilitan mediante configuración.
 | Starlink | Administración de servicios, facturación, recordatorios de pago por correo y sincronización automática al conocimiento de IA | Administración; consulta restringida por permiso |
 | Inventarios | Sincronización desde cPanel y consulta desde el asistente de los inventarios MWD/LWD y Motores | Administración para sincronizar; consulta por chat |
 | Información | Página informativa del sistema: propósito, capacidades, desarrollador y contacto | Todos los usuarios autenticados |
+| Sugerencias | Buzón anónimo para proponer mejoras, con imágenes opcionales y borrador local | Todos los usuarios autenticados; lectura solo administradores |
+| Auditoría | Registro anónimo de consultas y descargas, calidad de las respuestas, reportes PDF y Excel, y revisión de sugerencias | Administradores |
 | Administración | Usuarios, roles, permisos, categorías, sincronizaciones, web institucional y borradores | Administradores |
 
 ## Stack tecnológico
@@ -59,9 +63,12 @@ servicios externos que se habilitan mediante configuración.
 - Node.js con Express 5, CORS, Multer y dotenv.
 - Firebase Admin SDK para autenticación, perfiles y datos operativos.
 - MongoDB Atlas para documentos RAG, borradores, sincronizaciones, inventarios,
-  recordatorios y otros datos de servicio.
+  recordatorios, registro anónimo de auditoría, sugerencias y otros datos de
+  servicio.
 - Nodemailer para correo SMTP; cliente HTTP interno para Infobip, Gemini,
   Ollama y el puente de inventario.
+- ExcelJS, PDFKit y svg-to-pdfkit para los reportes de auditoría en Excel y
+  PDF (con el logo vectorial de la empresa).
 
 **IA y búsqueda**
 
@@ -84,7 +91,8 @@ Navegador (React/Vite)
         ▼
 Backend Express
   ├── Firebase Admin / Firestore  -> usuarios, perfiles, roles, recursos, Starlink
-  ├── MongoDB Atlas               -> RAG, borradores, papelera, inventarios, web
+  ├── MongoDB Atlas               -> RAG, borradores, papelera, inventarios, web,
+  │                                  auditoría y sugerencias
   ├── Google Drive (solo lectura) -> PDFs operativos compartidos
   ├── Puente PHP cPanel           -> inventarios MWD y Motores
   ├── Gemini / Ollama             -> respuestas, embeddings y parsing
@@ -146,6 +154,13 @@ en el mensaje.
   No sale mientras el usuario escribe ni con la pestaña oculta. Se puede cerrar,
   apagar con **No mostrar más** o desde **Configuración → Avisos de ayuda**; la
   preferencia se guarda en el navegador por usuario.
+- **Valorar respuestas**: debajo de cada respuesta terminada aparecen los
+  botones **útil** (verde) y **no útil** (rojo). Al marcar *no útil* se puede
+  indicar un motivo de una lista fija: incorrecta, incompleta, fuente
+  equivocada o no entendió la pregunta. La valoración es anónima, se puede
+  cambiar o quitar durante 7 días y no consume el límite de consultas del chat.
+  Cada usuario puede ocultar los botones desde **Configuración → Valorar
+  respuestas**; la preferencia se guarda en el navegador por usuario.
 
 ## Documentos, indexación y papelera
 
@@ -398,6 +413,76 @@ filtros, búsqueda, indicadores y accesos para contactar al responsable.
 - El módulo administra datos internos; no consulta ni modifica el portal externo
   de Starlink.
 
+## Auditoría y calidad de las respuestas
+
+El módulo **Auditoría** (solo administradores) tiene dos pestañas: **Uso y
+calidad** y **Sugerencias**. La pestaña de sugerencias muestra un contador con
+las que están sin revisar.
+
+### Registro anónimo
+
+- Se registra cada consulta al asistente y cada descarga de software, manuales
+  o archivos en la colección `auditoria_eventos` de MongoDB.
+- **No se guarda el texto de las preguntas ni quién consultó o descargó.** Cada
+  evento solo tiene la fecha, el resultado (respondida con fuentes, sin fuentes,
+  fuera de alcance, saludo, error, cancelada o rechazada), las fuentes citadas o
+  el archivo descargado, el tiempo de respuesta y, si existe, la valoración.
+- El registro se escribe cuando la respuesta ya terminó; un error al guardarlo
+  nunca interrumpe al usuario.
+
+### Uso y calidad
+
+- Indicadores: consultas, descargas, promedio mensual y tiempo de respuesta.
+- **Calidad de las respuestas**: porcentaje de respuestas útiles de los últimos
+  30 días, totales de útiles y no útiles, y la variación frente a los 30 días
+  anteriores.
+- Gráfico de uso en el tiempo agrupado por hora (rangos de hasta 7 días), día,
+  semana o mes, en hora de Lima.
+- Paneles de motivos de respuestas no útiles, fuentes que aparecen en
+  respuestas no útiles, resultado de las consultas, fuentes más citadas y
+  descargas más frecuentes.
+- Filtros por fecha, tipo de evento, valoración (útil, no útil o sin valorar)
+  y búsqueda, con detalle paginado de la actividad.
+
+### Reportes
+
+- **Reporte PDF** en A4 horizontal: indicadores, gráfico de uso, anillo de
+  calidad con sus motivos, rankings en cuadrícula y la actividad reciente
+  (los 60 eventos más recientes), con el logo de la empresa y numeración de
+  páginas.
+- **Excel**: hoja *Resumen* con indicadores y rankings, hoja *Uso en el tiempo*
+  y hoja *Actividad* con todo el detalle filtrable (hasta 20 000 eventos).
+- Los archivos se descargan como `Reporte_Auditoria_AAAA-MM-DD.pdf` y
+  `Reporte_Auditoria_AAAA-MM-DD.xlsx` y respetan los filtros aplicados.
+
+## Buzón de sugerencias
+
+Cualquier usuario autenticado puede proponer mejoras desde **Sugerir una
+mejora**, en la columna **Accesos y sugerencias** del menú principal.
+
+- **Anónimo**: la sugerencia se guarda sin uid, correo, nombre ni rol. Para
+  evitar envíos masivos se permiten 5 sugerencias por usuario cada 24 horas; ese
+  conteo vive solo en la memoria del servidor, con una huella que no se puede
+  revertir, y se pierde al reiniciarlo.
+- **Formulario**: categoría, título (8 a 120 caracteres) y descripción (30 a
+  3000 caracteres). Las categorías dependen de los módulos del rol: *Archivos y
+  documentos*, *Software y manuales* y *Starlink* solo aparecen si el rol tiene
+  ese módulo. Con **Otro** se escribe sobre qué parte del sistema trata (3 a 60
+  caracteres).
+- **Imágenes opcionales**: hasta 3. El navegador las reduce a 1600 px y las
+  vuelve a codificar, lo que elimina sus metadatos (ubicación, cámara). El
+  servidor solo acepta JPG, PNG o WebP de hasta 2 MB, comprobando el contenido
+  real del archivo. El formulario advierte que no se adjunten capturas con
+  credenciales, datos de clientes o datos personales.
+- **Borrador**: al cerrar con contenido se pregunta si se desea guardar un
+  borrador, seguir escribiendo o descartar. El borrador (solo texto) se guarda
+  en el navegador por usuario y se recupera al volver a abrir el buzón.
+- **Revisión**: en **Auditoría → Sugerencias** los administradores filtran por
+  estado y categoría, amplían las imágenes, cambian el estado (*nueva*, *en
+  revisión*, *implementada* o *descartada*) o eliminan la sugerencia junto con
+  sus imágenes.
+- Datos: colecciones `sugerencias` y `sugerencias_imagenes` de MongoDB.
+
 ## Acerca de
 
 La sección **Acerca de** está disponible en la barra lateral para todos los
@@ -437,10 +522,18 @@ usuarios autenticados. Presenta:
 
 - **Progreso de operaciones**: cargas, reemplazos, restauraciones, eliminaciones,
   publicaciones y otros trabajos largos muestran notificaciones de progreso.
+- **Descargas**: muestran un aviso *Descarga en curso* con barra de avance
+  (cuando el servidor informa el tamaño) y un botón para cancelar; un segundo
+  clic sobre la misma descarga no la repite.
 - **Notificaciones en vivo (SSE)**: el frontend se conecta a `GET /api/eventos`
-  mediante `EventSource`. Cuando otro usuario sube/edita archivos o recursos, o
-  se actualizan permisos de rol, los usuarios activos reciben un toast y una
-  notificación en la campana del topbar indicando que deben refrescar la página.
+  mediante `EventSource`. Cuando otro usuario sube/edita archivos o recursos,
+  los usuarios activos con acceso reciben un toast y una notificación en la
+  campana del topbar indicando que deben refrescar la página.
+- **Cambios de permisos de un rol**: el aviso solo llega a los usuarios de ese
+  rol y a los administradores. Muestra el nombre del rol tal como aparece en la
+  barra lateral (por ejemplo, *Ingeniero MWD*) y qué ganó o perdió (módulos y
+  categorías). Al recibirlo, el menú vuelve a pedir los permisos y se actualiza
+  sin recargar la página.
 - Las notificaciones en vivo **no se persisten en base de datos**. Se almacenan
   en `sessionStorage` (`north_ai_notifications`) y se limpian al iniciar o cerrar
   sesión.
@@ -479,6 +572,10 @@ backend/
       webEmpresa.service.js      Rastreo/indexación de la web corporativa
       corporateEmail.service.js  SMTP y códigos por correo
       starlinkReminders.service.js Recordatorios de pago
+      auditoria.service.js       Registro anónimo de uso, valoraciones y resúmenes
+      reportes-auditoria.service.js Reportes de auditoría en Excel y PDF
+      sugerencias.service.js     Buzón anónimo de sugerencias e imágenes
+    assets/                      Logo de la empresa (SVG y PNG) para los reportes
   storage/                       Archivos publicados y fotos de perfil (no versionados)
   inventory-bridge.php           Puente de lectura del hosting (instalar aparte)
 frontend/
@@ -491,11 +588,18 @@ frontend/
     components/AvisosAsistente.jsx Avisos periódicos de ayuda sobre el botón IA
     components/RecordatoriosStarlink.jsx Destinatarios y días de recordatorio
     hooks/useFotoPerfil.js       Carga de la foto de perfil con caché
+    hooks/useDescarga.js         Descargas con barra de avance y cancelación
+    hooks/useConexion.js         Detección de conexión al servidor
+    components/BuzonSugerencias.jsx Formulario anónimo de sugerencias y borrador
+    components/SugerenciasAuditoria.jsx Revisión de sugerencias en Auditoría
+    components/CalidadAsistente.jsx Calidad de las respuestas (últimos 30 días)
+    components/GraficaUsoAuditoria.jsx Gráfico de uso en el tiempo
     components/Recursos.jsx      Catálogo, descargas y versiones
     components/SubirRecursos.jsx Publicación administrativa de recursos
     pages/Chatbot.jsx            Chat SSE, fuentes y voz
     pages/GestionConocimiento.jsx Categorías, roles, RAG y sincronizaciones
     pages/GestionFacturacion.jsx Administración Starlink
+    pages/GestionAuditoria.jsx   Auditoría: uso, calidad, reportes y sugerencias
     pages/GestionUsuarios.jsx    Administración de usuarios
     pages/InformacionSistema.jsx Página informativa del sistema
     pages/Papelera.jsx           Restauración y eliminación
@@ -629,6 +733,10 @@ administrativos comprueban el rol desde el backend. Para SSE por `EventSource`,
 | Starlink | `/api/admin/starlink`, `/api/admin/starlink/sync-mongodb` | Registros, actualización y sincronización |
 | Recordatorios Starlink | `GET /api/admin/starlink/recordatorios/destinatarios`, `PUT .../destinatarios/:uid`, `POST .../destinatarios/:uid/enviar` | Destinatarios, días de aviso y envío inmediato |
 | Usuarios | `/api/admin/usuarios`, `PUT /api/admin/usuarios/:uid` | Administración de cuenta, rol y estado |
+| Valoraciones | `PUT /api/consultas/:id/valoracion` | Marcar una respuesta como útil o no útil (anónimo) |
+| Calidad del asistente | `GET /api/asistente/calidad` | Porcentaje de respuestas útiles de los últimos 30 días |
+| Auditoría | `GET /api/admin/auditoria/resumen`, `GET /api/admin/auditoria/eventos`, `GET /api/admin/auditoria/reporte/:formato` (`pdf` o `excel`) | Indicadores, detalle y reportes |
+| Sugerencias | `POST /api/sugerencias`, `GET /api/admin/sugerencias`, `PATCH/DELETE /api/admin/sugerencias/:id`, `GET /api/admin/sugerencias/imagenes/:id` | Envío anónimo, revisión, estado e imágenes |
 
 La lista es una guía de grupos funcionales, no sustituye el contrato de cada
 ruta ni documenta todos sus parámetros.
@@ -656,3 +764,6 @@ ruta ni documenta todos sus parámetros.
 - Las notificaciones en vivo se entregan por SSE a sesiones activas y se guardan
   temporalmente en `sessionStorage`; no son un historial persistente en servidor.
 - La implementación no incluye clasificación automática de PDFs al subirlos.
+- La auditoría y el buzón son anónimos por diseño: no permiten saber quién hizo
+  una consulta, una descarga, una valoración o una sugerencia. El anonimato no
+  impide que alguien se identifique por lo que escribe o adjunta.
