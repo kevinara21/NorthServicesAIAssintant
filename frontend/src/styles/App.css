@@ -356,7 +356,7 @@
   box-shadow: 0 0 0 1px rgba(255, 107, 111, 0.65);
 }
 
-/* Actualización de la información de la página web (Permisos de la IA) */
+/* Actualización de la información de la página web (Permisos por rol) */
 .web-pagina {
   display: flex;
   align-items: center;
@@ -1526,7 +1526,7 @@
    nada, así que se presenta como un botón tranquilo pero visible: borde
    suave, fondo translúcido y el icono de cierre que el usuario ya reconoce
    del encabezado del modal. Se aplica tanto al borrado definitivo de la
-   Papelera como a la eliminación de una categoría en Permisos de la IA. */
+   Papelera como a la eliminación de una categoría en Permisos por rol. */
 .modal-monitoreo-pozo-confirmacion .btn-monitoreo-pozo-cancel,
 .panel-conocimiento__peligro-acciones .btn-monitoreo-pozo-cancel {
   display: inline-flex;

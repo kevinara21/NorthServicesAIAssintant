@@ -32,6 +32,20 @@ async function leerRespuestaInventario(respuesta) {
 // todos los usuarios a la vez.
 // ============================================================
 
+// Módulos que se activan por rol, en el orden en que se muestran. `porDefecto`
+// es el valor cuando el rol aún no lo tiene guardado (igual que en el backend).
+const MODULOS_ROL = [
+  { id: 'starlink', etiqueta: 'Acceso al módulo Starlink', porDefecto: false },
+  { id: 'software_y_manuales', etiqueta: 'Acceso a Software y Manuales', porDefecto: false },
+  { id: 'inventario_mwd', etiqueta: 'Acceso al Inventario MWD', porDefecto: true },
+  { id: 'inventario_motores', etiqueta: 'Acceso al Inventario de Motores', porDefecto: true },
+  { id: 'anuncios', etiqueta: 'Aprobar y publicar anuncios', porDefecto: false },
+];
+const leerModulos = (modulos) => Object.fromEntries(MODULOS_ROL.map(({ id, porDefecto }) => [
+  id,
+  modulos?.[id] === undefined || modulos?.[id] === null ? porDefecto : modulos[id] === true,
+]));
+
 export default function GestionConocimiento({ token }) {
   const [categorias, setCategorias] = useState([]);
   const [roles, setRoles] = useState([]);
@@ -84,10 +98,7 @@ export default function GestionConocimiento({ token }) {
       (data.roles || []).forEach((item) => {
         inicial[item.clave] = {
           categorias: [...(item.categorias || [])],
-          modulos: {
-            starlink: item.modulos?.starlink === true,
-            software_y_manuales: item.modulos?.software_y_manuales === true,
-          },
+          modulos: leerModulos(item.modulos),
         };
       });
       setBorrador(inicial);
@@ -293,27 +304,14 @@ export default function GestionConocimiento({ token }) {
     });
   };
 
-  const alternarStarlink = (rol) => {
+  const alternarModulo = (rol, modulo) => {
     setBorrador((actual) => ({
       ...actual,
       [rol]: {
         ...actual[rol],
         modulos: {
           ...actual[rol]?.modulos,
-          starlink: !(actual[rol]?.modulos?.starlink === true),
-        },
-      },
-    }));
-  };
-
-  const alternarSoftwareYManuales = (rol) => {
-    setBorrador((actual) => ({
-      ...actual,
-      [rol]: {
-        ...actual[rol],
-        modulos: {
-          ...actual[rol]?.modulos,
-          software_y_manuales: !(actual[rol]?.modulos?.software_y_manuales === true),
+          [modulo]: !(actual[rol]?.modulos?.[modulo] === true),
         },
       },
     }));
@@ -324,10 +322,7 @@ export default function GestionConocimiento({ token }) {
   // vuelve al loader ni se repositiona el scroll.
   const sincronizarRol = (clave, permisos) => {
     const categoriasGuardadas = [...(permisos?.categorias || [])];
-    const modulosGuardados = {
-      starlink: permisos?.modulos?.starlink === true,
-      software_y_manuales: permisos?.modulos?.software_y_manuales === true,
-    };
+    const modulosGuardados = leerModulos(permisos?.modulos);
 
     setBorrador((actual) => ({
       ...actual,
@@ -523,16 +518,15 @@ const alternarActiva = async (categoria) => {
     if (!original || !actual) return false;
     const antes = [...(original.categorias || [])].sort().join('|');
     const despues = [...actual.categorias].sort().join('|');
-    return antes !== despues ||
-      (original.modulos?.starlink === true) !== (actual.modulos?.starlink === true) ||
-      (original.modulos?.software_y_manuales === true) !== (actual.modulos?.software_y_manuales === true);
+    const modulosAntes = leerModulos(original.modulos);
+    return antes !== despues || MODULOS_ROL.some(({ id }) => modulosAntes[id] !== (actual.modulos?.[id] === true));
   };
 
   if (cargando) return <OilLoader label="Cargando configuración de conocimiento" inline />;
 
   return (
     <div className="panel-conocimiento">
-      <h2 className="panel-conocimiento__titulo">Conocimiento y permisos por rol</h2>
+      <h2 className="panel-conocimiento__titulo">Permisos por rol</h2>
       <p className="panel-conocimiento__intro">
         Decide qué fuentes de conocimiento puede consultar cada rol.
         El Administrador tiene acceso total a todas las categorías.
@@ -757,11 +751,11 @@ const alternarActiva = async (categoria) => {
         </table>
       </div>
 
-      <h3 className="panel-conocimiento__seccion panel-conocimiento__seccion--roles">Permisos por rol</h3>
+      <h3 className="panel-conocimiento__seccion panel-conocimiento__seccion--roles">Configuración de cada rol</h3>
       {roles.length === 0 && <p className="panel-conocimiento__vacio">Todavía no hay roles registrados.</p>}
       {roles.map((rol) => {
         const esAdmin = rol.clave === 'administrador';
-        const configuracion = borrador[rol.clave] || { categorias: [], modulos: { starlink: false, software_y_manuales: false } };
+        const configuracion = borrador[rol.clave] || { categorias: [], modulos: leerModulos({}) };
         return (
           <div key={rol.clave} className="panel-conocimiento__rol">
             <div className="panel-conocimiento__rol-cabecera">
@@ -838,14 +832,12 @@ const alternarActiva = async (categoria) => {
 
             {!esAdmin && (
               <>
-                <label className="panel-conocimiento__modulo">
-                  <input type="checkbox" checked={configuracion.modulos.starlink === true} onChange={() => alternarStarlink(rol.clave)} />
-                  <span>Acceso al módulo Starlink</span>
-                </label>
-                <label className="panel-conocimiento__modulo">
-                  <input type="checkbox" checked={configuracion.modulos.software_y_manuales === true} onChange={() => alternarSoftwareYManuales(rol.clave)} />
-                  <span>Acceso a Software y Manuales</span>
-                </label>
+                {MODULOS_ROL.map(({ id, etiqueta }) => (
+                  <label key={id} className="panel-conocimiento__modulo">
+                    <input type="checkbox" checked={configuracion.modulos[id] === true} onChange={() => alternarModulo(rol.clave, id)} />
+                    <span>{etiqueta}</span>
+                  </label>
+                ))}
               </>
             )}
           </div>

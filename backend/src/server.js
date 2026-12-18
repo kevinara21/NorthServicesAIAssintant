@@ -16,7 +16,8 @@ const { enviarOtpCorporativo } = require('./services/corporateEmail.service');
 const { obtenerClavesGemini } = require('./utils/gemini');
 const recordatoriosStarlink = require('./services/starlinkReminders.service');
 const { crearServicioRecordatorios } = recordatoriosStarlink;
-const inventorySync = require('./services/inventorySync.service');
+const inventorySyncBase = require('./services/inventorySync.service');
+const inventorySync = inventorySyncBase;
 const driveOperaciones = require('./services/googleDrive');
 const ragCategorias = require('./services/ragCategorias.service');
 const rag = require('./services/rag.service');
@@ -24,6 +25,7 @@ const webEmpresa = require('./services/webEmpresa.service');
 const auditoria = require('./services/auditoria.service');
 const reportesAuditoria = require('./services/reportes-auditoria.service');
 const sugerencias = require('./services/sugerencias.service');
+const anuncios = require('./services/anuncios.service');
 const {
   prepararContenidoIndexable,
   prepararFragmentos,
@@ -1908,7 +1910,7 @@ const PALABRAS_CLAVE_REPORTES = [
 ];
 
 // Interruptor global de Google Drive. El Administrador lo cambia desde
-// "Permisos de la IA"; queda guardado en MongoDB y aplica a todos los
+// "Permisos por rol"; queda guardado en MongoDB y aplica a todos los
 // usuarios. Si no existe el documento, Drive se considera habilitado (el
 // comportamiento anterior). Se cachea unos segundos para no consultar Mongo
 // en cada mensaje del chat.
@@ -2533,9 +2535,12 @@ app.get('/api/perfil', verifyToken, async (req, res) => {
 
     const permisos = await ragCategorias.obtenerPermisosRol(req.user.rol);
     const fuentes = await ragCategorias.obtenerFuentesPermitidas(req.user.rol);
-    const [puedeUsarStarlink, puedeUsarRecursos] = await Promise.all([
+    const [puedeUsarStarlink, puedeUsarRecursos, puedeUsarInventarioMwd, puedeUsarInventarioMotores, puedeGestionarAnuncios] = await Promise.all([
       ragCategorias.puedeAccederModulo(req.user.rol, 'starlink'),
       ragCategorias.puedeAccederModulo(req.user.rol, 'software_y_manuales'),
+      ragCategorias.puedeAccederModulo(req.user.rol, 'inventario_mwd'),
+      ragCategorias.puedeAccederModulo(req.user.rol, 'inventario_motores'),
+      ragCategorias.puedeAccederModulo(req.user.rol, 'anuncios'),
     ]);
     // "Archivos" solo tiene sentido si el rol puede ver al menos una categoría
     // de documentos. La categoría del sistema "Software y Manuales" no cuenta:
@@ -2553,6 +2558,9 @@ app.get('/api/perfil', verifyToken, async (req, res) => {
         puedeUsarStarlink,
         puedeUsarRecursos,
         puedeUsarArchivos,
+        puedeUsarInventarioMwd,
+        puedeUsarInventarioMotores,
+        puedeGestionarAnuncios,
         permisosConfigurados: permisos.configurado,
       },
     });
@@ -3480,6 +3488,8 @@ function emitirEventoSistema(evento, restriccion = {}) {
   const payload = `data: ${JSON.stringify({ ...evento, fecha: new Date().toISOString() })}\n\n`;
   const cache = new Map();
   for (const [cliente, usuario] of clientesEventos) {
+    // Avisos personales (por ejemplo, la respuesta a una propuesta de anuncio).
+    if (restriccion.uid && usuario.uid !== restriccion.uid) continue;
     rolPuedeRecibirEvento(usuario.rol, restriccion, cache).then((puede) => {
       if (!puede || !clientesEventos.has(cliente)) return;
       try {
@@ -4652,6 +4662,35 @@ app.post(
         enviarEvento({ tipo: 'fin' });
         log.debug('Saludo o cortesía resuelto sin RAG ni Gemini.');
         return res.end();
+      }
+
+      // Inventarios por rol: desde aquí el chat usa una versión del servicio
+      // que solo devuelve los inventarios que el rol puede ver (el
+      // Administrador los ve todos). Sombrea al módulo completo.
+      const [verInventarioMwd, verInventarioMotores] = await Promise.all([
+        ragCategorias.puedeAccederModulo(req.user.rol, 'inventario_mwd'),
+        ragCategorias.puedeAccederModulo(req.user.rol, 'inventario_motores'),
+      ]);
+      const inventorySync = inventorySyncBase.crearAccesoInventario({ mwd: verInventarioMwd, motores: verInventarioMotores });
+      if (!verInventarioMwd || !verInventarioMotores) {
+        const textoInventario = normalizar(preguntaLimpia);
+        const pideDocumentacion = inventorySyncBase.esPreguntaDeDocumentacion(preguntaLimpia);
+        const pideMwd = !verInventarioMwd && !pideDocumentacion
+          && /\b(?:inventario\s+(?:de\s+)?(?:mwd|lwd|herramientas?)|(?:mwd|lwd)\s+inventario)\b/.test(textoInventario);
+        const pideMotores = !verInventarioMotores && !pideDocumentacion
+          && /\binventario\s+(?:de\s+)?motor(?:es)?\b/.test(textoInventario);
+        if (pideMwd || pideMotores) {
+          const nombre = pideMwd && pideMotores ? 'los inventarios MWD y de Motores'
+            : pideMwd ? 'el inventario MWD' : 'el inventario de Motores';
+          log.info(`[CHAT] Acceso a ${nombre} denegado para el rol "${req.user.rol || 'sin rol'}"`);
+          res.locals.auditoriaResultado = 'fuera_de_alcance';
+          enviarEvento({
+            tipo: 'texto',
+            texto: `No tengo acceso a ${nombre} para tu rol. Si necesitas consultarlo, pide al Administrador que lo active en los permisos de tu rol.`,
+          });
+          enviarEvento({ tipo: 'fin' });
+          return res.end();
+        }
       }
 
       if (inventorySync.esConsultaAmbiguaConteoKits(preguntaLimpia, contextoUsuario)) {
@@ -7071,7 +7110,7 @@ app.get('/api/admin/rag/permisos', verifyToken, requireAdmin, async (req, res) =
 
 // Qué cambió entre la configuración anterior y la nueva de un rol, para que la
 // notificación diga qué ganó o perdió y "Ver cambios" lleve al módulo afectado.
-const NOMBRES_MODULOS = { starlink: 'Starlink', software_y_manuales: 'Software y manuales' };
+const NOMBRES_MODULOS = { starlink: 'Starlink', software_y_manuales: 'Software y manuales', inventario_mwd: 'Inventario MWD', inventario_motores: 'Inventario de Motores', anuncios: 'Aprobar y publicar anuncios' };
 
 async function describirCambiosPermisos(anterior, nuevo) {
   const modulosAgregados = Object.keys(NOMBRES_MODULOS).filter((m) => !anterior.modulos?.[m] && nuevo.modulos?.[m]);
@@ -7121,7 +7160,7 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
       // restrictiva ni hace falta marcarle cada categoría.
       const guardadoAdmin = await ragCategorias.guardarPermisosRol(rol, {
         categorias: (await ragCategorias.listarCategorias({ incluirInactivas: true })).map((categoria) => categoria.id),
-        modulos: { starlink: true, software_y_manuales: true },
+        modulos: { starlink: true, software_y_manuales: true, inventario_mwd: true, inventario_motores: true, anuncios: true },
       });
       emitirEventoSistema({
         tipo: 'rol_actualizado',
@@ -7141,10 +7180,8 @@ app.put('/api/admin/rag/permisos/:rol', verifyToken, requireAdmin, async (req, r
     const anterior = await ragCategorias.obtenerPermisosRol(rol);
     const guardado = await ragCategorias.guardarPermisosRol(rol, {
       categorias: Array.isArray(req.body?.categorias) ? req.body.categorias : [],
-      modulos: {
-        starlink: req.body?.modulos?.starlink === true,
-        software_y_manuales: req.body?.modulos?.software_y_manuales === true,
-      },
+      // Los módulos que no vengan en el cuerpo conservan su valor actual.
+      modulos: { ...anterior.modulos, ...(req.body?.modulos || {}) },
     });
     const cambios = await describirCambiosPermisos(anterior, guardado);
     const nombreRol = await ragCategorias.nombreVisibleRol(rol);
@@ -8113,6 +8150,200 @@ const ERRORES_VALORACION = {
   antigua: [410, 'Esta respuesta ya no se puede valorar.'],
   no_existe: [404, 'No se encontró la consulta.'],
 };
+
+// ---------- Anuncios ----------
+// Cualquier usuario activo propone un anuncio; queda "pendiente" hasta que lo
+// aprueba alguien con el módulo "anuncios" (el Administrador o los roles a los
+// que se lo active). Quien tiene ese módulo publica directo. Todos ven los
+// anuncios publicados y vigentes.
+const subirImagenAnuncio = multer({
+  storage: multer.memoryStorage(),
+  limits: { files: 1, fileSize: anuncios.MAX_BYTES_IMAGEN, fields: 20, fieldSize: 16 * 1024 },
+}).single('imagen');
+
+function recibirImagenAnuncio(req, res, next) {
+  subirImagenAnuncio(req, res, (error) => {
+    if (!error) return next();
+    const mensajes = {
+      LIMIT_FILE_SIZE: 'La imagen debe pesar menos de 5 MB.',
+      LIMIT_UNEXPECTED_FILE: 'Adjunta una sola imagen.',
+    };
+    res.status(400).json({ ok: false, error: mensajes[error.code] || 'No se pudo recibir la imagen.' });
+  });
+}
+
+const puedeGestionarAnuncios = (req) => ragCategorias.puedeAccederModulo(req.user.rol, 'anuncios');
+const nombreUsuario = (req) => [req.user.nombre, req.user.apellido].filter(Boolean).join(' ') || req.user.email;
+
+// Lecturas con IA por usuario y día, para que nadie agote la cuota de Gemini.
+const LECTURAS_IA_ANUNCIO_POR_DIA = 30;
+const lecturasIaAnuncio = new Map();
+function puedeLeerConIa(uid) {
+  const hoy = new Date().toISOString().slice(0, 10);
+  const registro = lecturasIaAnuncio.get(uid);
+  const usadas = registro?.dia === hoy ? registro.usadas : 0;
+  if (usadas >= LECTURAS_IA_ANUNCIO_POR_DIA) return false;
+  lecturasIaAnuncio.set(uid, { dia: hoy, usadas: usadas + 1 });
+  return true;
+}
+
+function avisarAnuncioPublicado(anuncio, actorUid) {
+  emitirEventoSistema({
+    tipo: 'anuncio_publicado',
+    mensaje: `Nuevo anuncio: "${anuncio.titulo}".`,
+    entidad: 'anuncio',
+    entidadId: anuncio.id,
+    actorUid,
+  });
+}
+
+app.get('/api/anuncios', verifyToken, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  try {
+    const puedeGestionar = await puedeGestionarAnuncios(req);
+    const [lista, pendientes, misPropuestas] = await Promise.all([
+      anuncios.listar({ incluirVencidos: puedeGestionar && req.query.todos === '1', uid: req.user.uid }),
+      puedeGestionar ? anuncios.listarPendientes(req.user.uid) : [],
+      anuncios.listarDeAutor(req.user.uid),
+    ]);
+    res.json({ ok: true, anuncios: lista, pendientes, misPropuestas, puedeGestionar });
+  } catch (error) {
+    log.error('[ANUNCIOS] Error al listar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudieron cargar los anuncios.' });
+  }
+});
+
+app.get('/api/anuncios/:id/imagen', verifyToken, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  try {
+    const anuncio = await anuncios.obtener(req.params.id);
+    // Una propuesta sin publicar solo la ven su autor y quien la revisa.
+    const visible = anuncio && (anuncio.estado === 'publicado'
+      || anuncio.autor?.uid === req.user.uid
+      || await puedeGestionarAnuncios(req));
+    const imagen = visible ? await anuncios.obtenerImagen(req.params.id) : null;
+    if (!imagen) return res.status(404).json({ ok: false, error: 'No se encontró la imagen.' });
+    res.set('Cache-Control', 'private, max-age=86400');
+    res.type(imagen.mime).send(imagen.buffer);
+  } catch (error) {
+    res.status(500).json({ ok: false, error: 'No se pudo cargar la imagen.' });
+  }
+});
+
+app.post('/api/anuncios/analizar', verifyToken, recibirImagenAnuncio, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  try {
+    if (!puedeLeerConIa(req.user.uid)) {
+      return res.status(429).json({ ok: false, error: `Llegaste al máximo de ${LECTURAS_IA_ANUNCIO_POR_DIA} lecturas con IA por hoy. Completa los campos a mano.` });
+    }
+    const resultado = await anuncios.analizarImagen(req.file);
+    if (!resultado.ok) return res.status(resultado.estado).json({ ok: false, error: resultado.error });
+    res.json({ ok: true, campos: resultado.campos });
+  } catch (error) {
+    log.error('[ANUNCIOS] Error al analizar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudo analizar la imagen. Completa los campos a mano.' });
+  }
+});
+
+app.post('/api/anuncios', verifyToken, recibirImagenAnuncio, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  try {
+    const publicar = await puedeGestionarAnuncios(req);
+    const resultado = await anuncios.crear({
+      datos: req.body || {},
+      archivo: req.file,
+      autor: { uid: req.user.uid, nombre: nombreUsuario(req) },
+      publicar,
+    });
+    if (!resultado.ok) return res.status(resultado.estado).json({ ok: false, error: resultado.error });
+    if (publicar) {
+      avisarAnuncioPublicado(resultado.anuncio, req.user.uid);
+    } else {
+      // Solo lo reciben quienes pueden aprobar.
+      emitirEventoSistema({
+        tipo: 'anuncio_pendiente',
+        mensaje: `${nombreUsuario(req)} propuso un anuncio para aprobar: "${resultado.anuncio.titulo}".`,
+        entidad: 'anuncio',
+        entidadId: resultado.anuncio.id,
+        actorUid: req.user.uid,
+      }, { modulo: 'anuncios' });
+    }
+    res.status(201).json({ ok: true, anuncio: resultado.anuncio, publicado: publicar });
+  } catch (error) {
+    log.error('[ANUNCIOS] Error al guardar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudo guardar el anuncio.' });
+  }
+});
+
+// Quien gestiona edita cualquier anuncio. El autor solo edita sus propuestas
+// sin publicar; al guardarlas vuelven a revisión.
+app.put('/api/anuncios/:id', verifyToken, recibirImagenAnuncio, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  try {
+    const anuncio = await anuncios.obtener(req.params.id);
+    if (!anuncio) return res.status(404).json({ ok: false, error: 'No se encontró el anuncio.' });
+    const gestiona = await puedeGestionarAnuncios(req);
+    const esAutor = anuncio.autor?.uid === req.user.uid && anuncio.estado !== 'publicado';
+    if (!gestiona && !esAutor) return res.status(403).json({ ok: false, error: 'No puedes editar este anuncio.' });
+    const resultado = await anuncios.actualizar(req.params.id, {
+      datos: req.body || {},
+      archivo: req.file,
+      reenviar: !gestiona,
+      uid: req.user.uid,
+    });
+    if (!resultado.ok) return res.status(resultado.estado).json({ ok: false, error: resultado.error });
+    res.json({ ok: true, anuncio: resultado.anuncio });
+  } catch (error) {
+    log.error('[ANUNCIOS] Error al actualizar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudo guardar el anuncio.' });
+  }
+});
+
+app.post('/api/anuncios/:id/revision', verifyToken, requireModuloRag('anuncios'), async (req, res) => {
+  try {
+    const aprobar = req.body?.accion === 'aprobar';
+    if (!aprobar && req.body?.accion !== 'rechazar') return res.status(400).json({ ok: false, error: 'Acción no válida.' });
+    const resultado = await anuncios.revisar(req.params.id, {
+      aprobar,
+      motivo: req.body?.motivo,
+      revisor: { uid: req.user.uid, nombre: nombreUsuario(req) },
+    });
+    if (!resultado.ok) return res.status(resultado.estado).json({ ok: false, error: resultado.error });
+    if (aprobar) avisarAnuncioPublicado(resultado.anuncio, req.user.uid);
+    if (resultado.autorUid && resultado.autorUid !== req.user.uid) {
+      emitirEventoSistema({
+        tipo: aprobar ? 'anuncio_aprobado' : 'anuncio_rechazado',
+        mensaje: aprobar
+          ? `Tu anuncio "${resultado.anuncio.titulo}" fue aprobado y ya está publicado.`
+          : `Tu anuncio "${resultado.anuncio.titulo}" no fue aprobado: ${resultado.anuncio.motivoRechazo}`,
+        entidad: 'anuncio',
+        entidadId: resultado.anuncio.id,
+        actorUid: req.user.uid,
+      }, { uid: resultado.autorUid });
+    }
+    res.json({ ok: true, anuncio: resultado.anuncio });
+  } catch (error) {
+    log.error('[ANUNCIOS] Error al revisar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudo revisar el anuncio.' });
+  }
+});
+
+// Quien gestiona quita cualquier anuncio; el autor retira sus propuestas sin publicar.
+app.delete('/api/anuncios/:id', verifyToken, async (req, res) => {
+  if (!usuarioActivo(req, res)) return;
+  try {
+    const anuncio = await anuncios.obtener(req.params.id);
+    if (!anuncio) return res.status(404).json({ ok: false, error: 'No se encontró el anuncio.' });
+    const esAutor = anuncio.autor?.uid === req.user.uid && anuncio.estado !== 'publicado';
+    if (!esAutor && !(await puedeGestionarAnuncios(req))) return res.status(403).json({ ok: false, error: 'No puedes quitar este anuncio.' });
+    const resultado = await anuncios.eliminar(req.params.id);
+    if (!resultado.ok) return res.status(resultado.estado).json({ ok: false, error: resultado.error });
+    res.json({ ok: true });
+  } catch (error) {
+    log.error('[ANUNCIOS] Error al eliminar:', error.message);
+    res.status(500).json({ ok: false, error: 'No se pudo quitar el anuncio.' });
+  }
+});
 
 // ---------- Buzón anónimo de sugerencias ----------
 // Las imágenes llegan en memoria (multipart) y se guardan en MongoDB junto a

@@ -629,9 +629,31 @@ async function eliminarCategoria(id, { eliminarDocumentos = true } = {}) {
 // PERMISOS POR ROL
 // ============================================================
 
+// Módulos que se habilitan por rol y su valor cuando el rol no los tiene
+// configurados. Los inventarios empiezan ACTIVADOS: al añadir su permiso
+// ningún rol pierde el acceso que ya tenía; el Administrador lo quita en
+// "Permisos por rol" a los roles que no lo necesiten.
+const MODULOS_POR_DEFECTO = {
+  starlink: false,
+  software_y_manuales: false,
+  inventario_mwd: true,
+  inventario_motores: true,
+  // Publicar y gestionar anuncios (todos los usuarios los ven).
+  anuncios: false,
+};
+
+// Lee los módulos de un documento de permisos (o de un cuerpo enviado por el
+// panel). Un módulo que falta toma su valor por defecto.
+function leerModulos(modulos) {
+  return Object.fromEntries(Object.entries(MODULOS_POR_DEFECTO).map(([modulo, porDefecto]) => {
+    const valor = modulos?.[modulo];
+    return [modulo, valor === undefined || valor === null ? porDefecto : valor === true];
+  }));
+}
+
 async function obtenerPermisosRol(rol) {
   const id = normalizarClave(rol);
-  if (!id) return { rol: '', categorias: [], modulos: { starlink: false, software_y_manuales: false }, configurado: false };
+  if (!id) return { rol: '', categorias: [], modulos: leerModulos({}), configurado: false };
 
   const ahora = Date.now();
   const cacheado = cachePermisos.get(id);
@@ -649,15 +671,12 @@ async function obtenerPermisosRol(rol) {
 
   let resultado;
   if (!documento) {
-    resultado = { rol: id, categorias: [], modulos: { starlink: false, software_y_manuales: false }, configurado: false };
+    resultado = { rol: id, categorias: [], modulos: leerModulos({}), configurado: false };
   } else {
     resultado = {
       rol: id,
       categorias: Array.isArray(documento.categorias) ? documento.categorias : [],
-      modulos: {
-        starlink: documento?.modulos?.starlink === true,
-        software_y_manuales: documento?.modulos?.software_y_manuales === true,
-      },
+      modulos: leerModulos(documento?.modulos),
       configurado: true,
     };
   }
@@ -679,6 +698,7 @@ async function guardarPermisosRol(rol, { categorias = [], modulos = {} } = {}) {
   }
 
   const categoriasValidas = await listarCategorias({ incluirInactivas: true });
+  const modulosLimpios = leerModulos(modulos);
   const categoriasLimpias = [
     ...new Set(categorias.map((valor) => String(valor || '').trim()).filter(Boolean)),
   ].filter((valor) => categoriasValidas.some((categoria) => categoria.id === valor));
@@ -691,10 +711,7 @@ async function guardarPermisosRol(rol, { categorias = [], modulos = {} } = {}) {
         $set: {
           rol: id,
           categorias: categoriasLimpias,
-          modulos: {
-            starlink: modulos?.starlink === true,
-            software_y_manuales: modulos?.software_y_manuales === true,
-          },
+          modulos: modulosLimpios,
           actualizadoEn: new Date(),
         },
       },
@@ -705,10 +722,7 @@ async function guardarPermisosRol(rol, { categorias = [], modulos = {} } = {}) {
   return {
     rol: id,
     categorias: categoriasLimpias,
-    modulos: {
-      starlink: modulos?.starlink === true,
-      software_y_manuales: modulos?.software_y_manuales === true,
-    },
+    modulos: { ...modulosLimpios },
   };
 }
 

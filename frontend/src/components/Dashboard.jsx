@@ -21,7 +21,7 @@ import {
   FiActivity,
 } from 'react-icons/fi';
 import { FaRobot } from 'react-icons/fa';
-import { LuCog, LuGauge, LuLightbulb, LuMonitorPlay, LuSatelliteDish } from 'react-icons/lu';
+import { LuCog, LuGauge, LuLightbulb, LuMegaphone, LuMonitorPlay, LuSatelliteDish } from 'react-icons/lu';
 import { SiClaude, SiGoogledrive } from 'react-icons/si';
 import { apiFetch } from '../services/api';
 import ThemeToggle from './common/ThemeToggle';
@@ -44,6 +44,8 @@ const Papelera = lazy(() => import('../pages/Papelera'));
 const InformacionSistema = lazy(() => import('../pages/InformacionSistema'));
 const GestionAuditoria = lazy(() => import('../pages/GestionAuditoria'));
 const BuzonSugerencias = lazy(() => import('./BuzonSugerencias'));
+const Anuncios = lazy(() => import('./Anuncios'));
+const AnunciosInicio = lazy(() => import('./AnunciosInicio'));
 
 const cargandoVista = <div className="dashboard-view-loading">Cargando…</div>;
 
@@ -58,6 +60,10 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const [puedeUsarStarlink, setPuedeUsarStarlink] = useState(false);
   const [puedeUsarRecursos, setPuedeUsarRecursos] = useState(false);
   const [puedeUsarArchivos, setPuedeUsarArchivos] = useState(false);
+  // Inventarios: activados hasta que el perfil diga lo contrario, igual que
+  // su valor por defecto en el backend, para que los accesos no parpadeen.
+  const [puedeVerInventarioMwd, setPuedeVerInventarioMwd] = useState(true);
+  const [puedeVerInventarioMotores, setPuedeVerInventarioMotores] = useState(true);
   const [menuAbierto, setMenuAbierto] = useState(false);
   const [asistenteAbierto, setAsistenteAbierto] = useState(false);
   const [asistenteCargado, setAsistenteCargado] = useState(false);
@@ -100,6 +106,8 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
         setPuedeUsarStarlink(permisos.facturacion);
         setPuedeUsarRecursos(permisos.recursos);
         setPuedeUsarArchivos(permisos.archivos);
+        setPuedeVerInventarioMwd(esAdministrador || data.usuario?.puedeUsarInventarioMwd !== false);
+        setPuedeVerInventarioMotores(esAdministrador || data.usuario?.puedeUsarInventarioMotores !== false);
       }
       return permisos;
     } catch {
@@ -183,6 +191,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
 
   const opcionesPrincipales = [
     { id: 'inicio', label: 'Inicio', icon: FiHome, desc: 'Resumen y accesos rápidos.' },
+    { id: 'anuncios', label: 'Anuncios', icon: LuMegaphone, desc: 'Comunicados para todo el personal.' },
     ...(esAdministrador || puedeUsarRecursos
       ? [{ id: 'recursos', label: 'Recursos', icon: FiBookOpen, desc: 'Software y manuales corporativos.' }]
       : []),
@@ -203,7 +212,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const opcionesAdmin = [
     { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales.' },
     { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de cuentas.' },
-    { id: 'conocimiento', label: 'Permisos de la IA', icon: FiShield, desc: 'Categorías por rol y sincronización.' },
+    { id: 'conocimiento', label: 'Permisos por rol', icon: FiShield, desc: 'Categorías, módulos y accesos.' },
     ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales.' }] : []),
     { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas y descargas registradas.' },
   ];
@@ -211,13 +220,13 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
   const accesosAdmin = [
     { id: 'publicar-recursos', label: 'Publicar recursos', icon: FiUploadCloud, desc: 'Sube software y manuales.' },
     { id: 'usuarios', label: 'Gestionar usuarios', icon: FiUsers, desc: 'Altas, roles y estado de cuentas.' },
-    { id: 'conocimiento', label: 'Permisos de la IA', icon: FiShield, desc: 'Categorías por rol y sincronización.' },
+    { id: 'conocimiento', label: 'Permisos por rol', icon: FiShield, desc: 'Categorías, módulos y accesos.' },
     ...(puedeUsarStarlink ? [{ id: 'facturacion', label: 'Gestionar Starlink', icon: LuSatelliteDish, desc: 'Kits, pagos y credenciales.' }] : []),
     { id: 'auditoria', label: 'Auditoría', icon: FiActivity, desc: 'Consultas y descargas registradas.' },
   ];
 
   // Módulos que un rol NO administrador puede gestionar cuando el
-  // Administrador se los habilita en "Permisos de la IA". Se muestran en
+  // Administrador se los habilita en "Permisos por rol". Se muestran en
   // la sección "Administración" de la barra lateral, no en el menú general.
   const opcionesAdminRol = [
 
@@ -255,6 +264,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
         : <section><h1>Papelera</h1><p>Tu rol no tiene categorías de documentos asignadas. Comunícate con el administrador si necesitas acceso.</p></section>;
       case 'perfil': return <Perfil usuario={usuario} token={token} onUsuarioActualizado={onUsuarioActualizado} fotoPerfilUrl={fotoPerfilUrl} />;
       case 'informacion-sistema': return <InformacionSistema />;
+      case 'anuncios': return <Anuncios token={token} />;
       default:
         return (
           <section className="dashboard-home-layout">
@@ -296,7 +306,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
               )}
             </div>
             <aside className="company-pages">
-              <span className="dashboard-eyebrow">Accesos</span>
+              <span className="dashboard-eyebrow">Accesos de la empresa</span>
               {/* Toda la tarjeta lleva a la página oficial, igual que los
                   demás accesos (antes tenía un enlace "Página oficial" aparte). */}
               <a className="company-overview company-overview--enlace" href="https://northservices.com.pe/" target="_blank" rel="noreferrer">
@@ -338,6 +348,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                     </span>
                   </span>
                 </div>
+                {puedeVerInventarioMwd && (
                 <a href="https://northservices.com.pe/inventorymwd/" target="_blank" rel="noreferrer">
                   <span className="acceso-icono"><LuGauge aria-hidden="true" /></span>
                   <span className="acceso-texto">
@@ -346,6 +357,8 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                   </span>
                   <FiExternalLink aria-hidden="true" />
                 </a>
+                )}
+                {puedeVerInventarioMotores && (
                 <a href="https://northservices.com.pe/inventorymotors/" target="_blank" rel="noreferrer">
                   <span className="acceso-icono"><LuCog aria-hidden="true" /></span>
                   <span className="acceso-texto">
@@ -354,6 +367,7 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
                   </span>
                   <FiExternalLink aria-hidden="true" />
                 </a>
+                )}
                 <button type="button" className="company-inventory-link-button" onClick={() => setMonitoreoAbierto(true)}>
                   <span className="acceso-icono"><LuMonitorPlay aria-hidden="true" /></span>
                   <span className="acceso-texto">
@@ -541,6 +555,11 @@ const [vistaActiva, setVistaActiva] = useState('inicio');
               )}
           </div>
         </section>
+
+      {/* Anuncios vigentes: lo primero que se ve al iniciar sesión. */}
+      <Suspense fallback={null}>
+        <AnunciosInicio token={token} uid={usuario?.uid} inicioSesion={inicioSesion} onVerTodos={() => cambiarVista('anuncios')} />
+      </Suspense>
 
       <AvisosAsistente
         uid={usuario?.uid}

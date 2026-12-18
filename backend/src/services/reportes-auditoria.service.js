@@ -62,10 +62,10 @@ const VALORACIONES = { like: 'Útil', dislike: 'No útil', sin_valorar: 'Sin val
 const AGRUPACIONES = { hora: 'Por hora', dia: 'Por día', semana: 'Por semana', mes: 'Por mes' };
 // Periodos rápidos de la pantalla (botones Hora / Día / Semana / Mes / Todo).
 const PERIODOS = {
-  hora: 'Hoy',
-  dia: 'Últimos 30 días',
-  semana: 'Últimas 12 semanas',
-  mes: 'Últimos 12 meses',
+  hoy: 'Hoy',
+  '7dias': 'Últimos 7 días',
+  '30dias': 'Últimos 30 días',
+  '12meses': 'Últimos 12 meses',
   todo: 'Todo el historial',
 };
 const UNIDADES = {

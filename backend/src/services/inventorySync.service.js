@@ -1372,7 +1372,41 @@ function identificadorVisible(registro, inventario = null) {
   return m.descripcion || m.nombre || 'Equipo sin serie';
 }
 
+// Versión del servicio limitada a los inventarios que el rol puede ver.
+// El chat la crea en cada consulta: las búsquedas descartan los registros de
+// un inventario sin permiso y los clasificadores no reconocen sus consultas,
+// así que ningún dato de ese inventario llega a la respuesta ni al modelo.
+function crearAccesoInventario({ mwd = true, motores = true } = {}) {
+  if (mwd && motores) return module.exports;
+  const tiposPermitidos = new Set([mwd && INVENTORIES.mwd.tipo, motores && INVENTORIES.motores.tipo].filter(Boolean));
+  const inventarioPermitido = (inventario) => (inventario === 'mwd' ? mwd : motores);
+  const filtrarDocumentos = (lista) => (Array.isArray(lista) ? lista.filter((documento) => tiposPermitidos.has(documento?.tipo)) : lista);
+  const vacio = async () => [];
+  return {
+    ...module.exports,
+    buscarInventario: async (...args) => filtrarDocumentos(await buscarInventario(...args)),
+    buscarInventarioPorTexto: async (...args) => filtrarDocumentos(await buscarInventarioPorTexto(...args)),
+    buscarFichasPorIdentificador: async (...args) => (await buscarFichasPorIdentificador(...args))
+      .filter(({ inventario }) => inventarioPermitido(inventario)),
+    buscarPorUbicacion: async (...args) => {
+      const lugares = (await buscarPorUbicacion(...args) || []).filter(({ inventario }) => inventarioPermitido(inventario));
+      return lugares.length ? lugares : null;
+    },
+    buscarHerramientas: mwd ? buscarHerramientas : vacio,
+    clasificarConsultaEquipoMWD: mwd ? clasificarConsultaEquipoMWD : async () => null,
+    clasificarConsultasEquipoMWD: mwd ? clasificarConsultasEquipoMWD : vacio,
+    // El conteo ambiguo de "kits" compara Starlink con ubicaciones MWD.
+    esConsultaAmbiguaConteoKits: mwd ? esConsultaAmbiguaConteoKits : () => false,
+    clasificarConsultaMotores: motores ? clasificarConsultaMotores : async () => null,
+    buscarEquiposMotores: motores ? buscarEquiposMotores : vacio,
+    buscarMotoresPorInspeccion: motores ? buscarMotoresPorInspeccion : vacio,
+    buscarMotoresPorFechaRegistro: motores ? buscarMotoresPorFechaRegistro : vacio,
+    buscarUltimaInspeccionMotores: motores ? buscarUltimaInspeccionMotores : vacio,
+  };
+}
+
 module.exports = {
+  crearAccesoInventario,
   identificadorVisible,
   clasificarConsultaMotores,
   buscarEquiposMotores,

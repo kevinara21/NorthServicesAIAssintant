@@ -76,33 +76,32 @@ function sumarDias(fecha, dias) {
   return d.toISOString().slice(0, 10);
 }
 
-// Periodos de la parte superior. Cada uno fija el rango Desde/Hasta (que
-// filtra TODA la pantalla: tarjetas, calidad, rankings y actividad) y la
-// agrupación de la gráfica.
+// Periodos de la parte superior. El nombre de cada botón es el RANGO de
+// tiempo que se muestra (antes "Día" mostraba 30 días y "Mes" 12 meses, y se
+// confundía con la agrupación). Cada uno fija Desde/Hasta, que filtra TODA la
+// pantalla (tarjetas, calidad, rankings y actividad), y cómo se agrupa la
+// gráfica.
 const PERIODOS = [
-  { id: 'hora', etiqueta: 'Hora', ayuda: 'Hoy, hora por hora', rango: (hoy) => ({ desde: hoy, hasta: hoy }) },
-  { id: 'dia', etiqueta: 'Día', ayuda: 'Últimos 30 días, día por día', rango: (hoy) => ({ desde: sumarDias(hoy, -29), hasta: hoy }) },
+  { id: 'hoy', etiqueta: 'Hoy', ayuda: 'Hoy completo (00:00 a 23:59), hora por hora', agrupar: 'hora', rango: (hoy) => ({ desde: hoy, hasta: hoy }) },
+  { id: '7dias', etiqueta: '7 días', ayuda: 'Últimos 7 días contando hoy, día por día', agrupar: 'dia', rango: (hoy) => ({ desde: sumarDias(hoy, -6), hasta: hoy }) },
+  { id: '30dias', etiqueta: '30 días', ayuda: 'Últimos 30 días contando hoy, día por día', agrupar: 'dia', rango: (hoy) => ({ desde: sumarDias(hoy, -29), hasta: hoy }) },
   {
-    id: 'semana',
-    etiqueta: 'Semana',
-    ayuda: 'Últimas 12 semanas, semana por semana',
-    rango: (hoy) => {
-      const diaSemana = (new Date(`${hoy}T00:00:00Z`).getUTCDay() + 6) % 7; // 0 = lunes
-      return { desde: sumarDias(hoy, -diaSemana - 77), hasta: hoy };
-    },
-  },
-  {
-    id: 'mes',
-    etiqueta: 'Mes',
-    ayuda: 'Últimos 12 meses, mes por mes',
+    id: '12meses',
+    etiqueta: '12 meses',
+    ayuda: 'Últimos 12 meses contando el actual, mes por mes',
+    agrupar: 'mes',
     rango: (hoy) => {
       const d = new Date(`${hoy.slice(0, 7)}-01T00:00:00Z`);
       d.setUTCMonth(d.getUTCMonth() - 11);
       return { desde: d.toISOString().slice(0, 10), hasta: hoy };
     },
   },
-  { id: 'todo', etiqueta: 'Todo', ayuda: 'Toda la actividad registrada', rango: () => ({ desde: '', hasta: '' }) },
+  { id: 'todo', etiqueta: 'Todo', ayuda: 'Desde que se activó el registro', agrupar: null, rango: () => ({ desde: '', hasta: '' }) },
 ];
+
+// "16 dic 2026" a partir de YYYY-MM-DD, para mostrar el rango exacto.
+const fechaLegible = (iso) => new Date(`${iso}T12:00:00Z`).toLocaleDateString('es-PE', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+const NOMBRE_AGRUPACION = { hora: 'hora por hora', dia: 'día por día', semana: 'semana por semana', mes: 'mes por mes' };
 
 // Días que abarca el rango filtrado (null si no hay fecha de inicio).
 function diasDelRango({ desde, hasta }) {
@@ -146,10 +145,8 @@ function UsoAuditoria({ token }) {
   const [actualizadoEn, setActualizadoEn] = useState(null);
   const { notificarExito } = useNotification();
 
-  const agruparEfectivo = ['hora', 'dia', 'semana', 'mes'].includes(periodo)
-    ? periodo
-    : agrupacionAutomatica(diasDelRango(aplicados));
   const periodoActual = PERIODOS.find(({ id }) => id === periodo);
+  const agruparEfectivo = periodoActual?.agrupar || agrupacionAutomatica(diasDelRango(aplicados));
 
   const consulta = useCallback((extra = {}) => {
     const parametros = new URLSearchParams();
@@ -270,9 +267,14 @@ function UsoAuditoria({ token }) {
   const unidadPromedio = { hora: 'hora', dia: 'día', semana: 'semana', mes: 'mes' }[agruparResumen];
   const unidadesPromedio = { hora: 'horas', dia: 'días', semana: 'semanas', mes: 'meses' }[agruparResumen];
   const femenino = agruparResumen === 'hora' || agruparResumen === 'semana';
-  const textoPeriodo = periodoActual && periodo !== 'todo'
-    ? periodoActual.ayuda.split(',')[0]
-    : periodo === 'personalizado' ? 'Rango Desde/Hasta elegido' : 'Desde que se activó el registro';
+  // Rango exacto en palabras, para la línea bajo los botones y las tarjetas.
+  const rangoExacto = aplicados.desde && aplicados.hasta
+    ? (aplicados.desde === aplicados.hasta ? fechaLegible(aplicados.desde) : `${fechaLegible(aplicados.desde)} al ${fechaLegible(aplicados.hasta)}`)
+    : aplicados.desde ? `desde ${fechaLegible(aplicados.desde)}`
+      : aplicados.hasta ? `hasta ${fechaLegible(aplicados.hasta)}` : 'todo el historial';
+  const textoPeriodo = periodo === 'todo' && !aplicados.desde && !aplicados.hasta
+    ? 'Todo el historial (desde que se activó el registro)'
+    : `${periodoActual ? periodoActual.etiqueta : 'Rango elegido'}: ${rangoExacto}`;
   const tiempo = resumen?.tiempo || { consultas: 0, sumaMs: 0, promedioMs: resumen?.tiempoPromedioMs || 0, medianaMs: 0, minimoMs: 0, maximoMs: 0 };
   const totalConsultas = resumen?.totalConsultas ?? 0;
   const totalDescargas = resumen?.totalDescargas ?? 0;
@@ -326,13 +328,14 @@ function UsoAuditoria({ token }) {
       ? {
         filas: [
           ['Periodo', textoPeriodo],
-          ['Fórmula', 'Suma de los tiempos de respuesta ÷ respuestas'],
+          ['Fórmula', 'Suma de los tiempos de respuesta ÷ respuestas del periodo'],
           ['Aplicada', `${segundos(tiempo.sumaMs)} ÷ ${tiempo.consultas} = ${segundos(tiempo.promedioMs)}`],
+          ['Respuestas contadas', `${tiempo.consultas} de ${plural(totalConsultas, 'consulta', 'consultas')} del periodo`],
           ['Resultado', `${segundos(tiempo.promedioMs)} de promedio`],
           ['Mediana', `${segundos(tiempo.medianaMs)} (la mitad tardó menos)`],
           ['Más rápida / lenta', `${segundos(tiempo.minimoMs)} / ${segundos(tiempo.maximoMs)}`],
         ],
-        nota: 'Solo respuestas reales (con o sin fuentes); no cuenta saludos, fuera de alcance ni errores. Unas pocas respuestas lentas suben mucho el promedio; la mediana muestra el tiempo típico.',
+        nota: 'Solo cuenta las respuestas reales del periodo elegido (con o sin fuentes). Los saludos, las preguntas fuera de alcance y los errores se responden al instante y no se cuentan, por eso el número puede ser menor que el total de Consultas. Unas pocas respuestas lentas suben mucho el promedio; la mediana muestra el tiempo típico.',
       }
       : { filas: [['Periodo', textoPeriodo]], nota: 'Aún no hay respuestas en este periodo.' },
   };
@@ -397,8 +400,11 @@ function UsoAuditoria({ token }) {
             </button>
           ))}
         </div>
+        {/* Rango exacto que se está viendo y cómo se agrupa la gráfica. */}
         <small className="auditoria__periodos-ayuda">
-          {periodoActual ? periodoActual.ayuda : 'Rango personalizado (Desde / Hasta)'}
+          <strong>Mostrando:</strong> {periodo === 'todo' && !aplicados.desde && !aplicados.hasta ? 'todo el historial, desde que se activó el registro' : rangoExacto}
+          {' · '}gráfica {NOMBRE_AGRUPACION[agruparEfectivo]}
+          {periodoActual && periodo !== 'todo' ? ` · ${periodoActual.ayuda.split(',')[0]}` : ''}
         </small>
       </div>
 
@@ -470,7 +476,7 @@ function UsoAuditoria({ token }) {
             icono: FiClock,
             etiqueta: 'Tiempo de respuesta',
             valor: segundos(tiempo.promedioMs),
-            ayuda: tiempo.consultas ? `Promedio · mediana ${segundos(tiempo.medianaMs)}` : 'Promedio por consulta',
+            ayuda: tiempo.consultas ? `Promedio de ${plural(tiempo.consultas, 'respuesta', 'respuestas')} · mediana ${segundos(tiempo.medianaMs)}` : 'Promedio por respuesta',
             tono: 'ambar',
             explicacion: explicaciones.Tiempo,
           },
